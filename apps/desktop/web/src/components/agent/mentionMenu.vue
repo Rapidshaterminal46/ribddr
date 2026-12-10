@@ -1,0 +1,497 @@
+<template>
+  <div v-click-outside:[clickOutsideExclude]="closeMenu" class="mentionMenu" @keydown.capture="handleKeydown">
+    <actionButton v-if="!hideTrigger" class="mentionButton" iconOnly compactTouch :disabled="disabled" :aria-expanded="visible" :aria-controls="listId" aria-label="提及节点输出" title="提及节点输出" @mousedown.prevent @click="visible ? closeMenu() : openMenu()"><icon-at :size="16" aria-hidden="true" /></actionButton>
+    <teleport to="body">
+      <div v-if="visible" ref="popupElement" class="mentionMenu mentionOverlay" :style="popupStyle" @keydown.capture="handleKeydown">
+        <div class="mentionPopup" :style="{ maxHeight: `${popupHeight}px` }">
+          <div class="mentionHeader"><strong>提及节点输出</strong><actionButton iconOnly compactTouch aria-label="关闭提及" @click="closeMenu"><icon-x :size="14" aria-hidden="true" /></actionButton></div>
+          <div class="mentionScopes" aria-label="提及来源">
+            <button v-for="item in scopes" :key="item.id" type="button" :class="{ selected: scope === item.id }" :aria-pressed="scope === item.id" @click="changeScope(item.id)">{{ item.name }}</button>
+          </div>
+          <div v-if="selectedNode || selectedCanvas" class="mentionBreadcrumb">
+            <actionButton iconOnly compactTouch aria-label="返回上一级" @click="goBack"><icon-chevron-left :size="15" aria-hidden="true" /></actionButton>
+            <span :title="breadcrumb">{{ breadcrumb }}</span>
+          </div>
+          <div class="mentionSearch"><textInput v-model="search" clearable :placeholder="searchPlaceholder" aria-label="搜索提及内容"><template #prefix><icon-search :size="15" /></template></textInput></div>
+          <div ref="listScrollbar" class="mentionScroll" :style="{ maxHeight: `${Math.max(90, popupHeight - (selectedNode || selectedCanvas ? 218 : 188))}px` }">
+            <div :id="listId" class="mentionList" role="listbox" aria-label="可提及内容" :aria-busy="loading || selecting" :aria-multiselectable="!!selectedNode">
+              <div v-if="loading && !rows.length" class="mentionStatus" role="status">正在加载…</div>
+              <div v-else-if="loadError" class="mentionStatus" role="alert"><span>{{ loadError }}</span><actionButton class="mentionRetry" compactTouch @click="loadList()">重试</actionButton></div>
+              <div v-else-if="!rows.length" class="mentionStatus" role="status">{{ emptyText }}</div>
+              <div class="mentionRows" :style="{ height: `${listVirtualizer.getTotalSize()}px` }">
+                <button v-for="{ row, index, start } in visibleRows" :id="`${listId}-${index}`" :key="`${row.kind}-${row.id}`" class="mentionItem" :style="{ transform: `translateY(${start}px)` }" :class="{ active: index === activeIndex, unavailable: !row.available, checked: row.kind === 'output' && selectedOutputs.includes(row.id) }" type="button" role="option" :aria-selected="row.kind === 'output' ? selectedOutputs.includes(row.id) : index === activeIndex" :aria-disabled="!row.available || selecting" :aria-posinset="index + 1" :aria-setsize="rows.length" :title="row.name" @mouseenter="activeIndex = index" @focus="activeIndex = index" @mousedown.prevent @click="chooseRow(row)">
+                  <mentionThumbnail :thumbnail="row.thumbnail" :directory="directory"><component :is="row.kind === 'canvas' ? IconVector : row.dataType === 'image' || row.dataType === 'mask' ? IconPhoto : row.dataType === 'video' ? IconVideo : row.dataType === 'audio' ? IconMusic : row.dataType ? IconFileText : IconBox" :size="18" /></mentionThumbnail>
+                  <span class="mentionContent"><span class="mentionName">{{ row.name }}</span><span v-if="row.description" class="mentionDescription">{{ row.description }}</span></span>
+                  <span v-if="!row.available" class="mentionState">暂无输出</span>
+                  <span v-else-if="row.kind === 'output'" class="mentionCheck" :class="{ selected: selectedOutputs.includes(row.id) }"><icon-check v-if="selectedOutputs.includes(row.id)" :size="12" /></span>
+                  <icon-chevron-right v-else-if="row.kind === 'canvas' || row.kind === 'node' && row.outputCount > 1" :size="14" class="mentionArrow" />
+                </button>
+              </div>
+              <actionButton v-if="hasMore && !loadError" class="mentionMore" size="medium" compactTouch :loading="loading" :disabled="selecting" @click="loadMore">加载更多</actionButton>
+            </div>
+          </div>
+          <div class="mentionFooter"><span>{{ selectedNode ? `已选 ${selectedOutputs.length} 项` : '↑ ↓ 选择 · Enter 确认 · Esc 关闭' }}</span><actionButton v-if="selectedNode" variant="ink" compactTouch :loading="selecting" :disabled="!selectedOutputs.length" @click="confirmOutputs">插入引用</actionButton><span v-else-if="selecting">正在插入…</span></div>
+          <div v-if="selectionError" class="mentionError" role="alert">{{ selectionError }}</div>
+        </div>
+      </div>
+    </teleport>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { translate } from "@coda/i18n/vue";
+
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type CSSProperties } from "vue";
+import { useVirtualizer } from "@tanstack/vue-virtual";
+import { IconAt, IconBox, IconCheck, IconChevronLeft, IconChevronRight, IconFileText, IconVector, IconVideo, IconMusic, IconPhoto, IconSearch, IconX } from "@tabler/icons-vue";
+import type { AgentMention } from "@coda/contracts/agent/types";
+import { vClickOutside } from "@/lib/clickOutside";
+import { useMentionSources, type MentionNode, type MentionOutput } from "./mentionSources";
+import actionButton from "@/components/ui/actionButton.vue";
+import mentionThumbnail from "./mentionThumbnail.vue";
+
+const props = defineProps<{ directory?: string; active: boolean; disabled: boolean; query?: string; editor?: HTMLElement; currentCanvasId?: string; hideTrigger?: boolean }>();
+const emit = defineEmits<{ select: [mentions: AgentMention[]]; dismiss: []; open: [] }>();
+const sources = useMentionSources(() => props.directory);
+const listId = useId();
+const scopes = [{ id: "current", get name() { return translate("当前工作台"); } }, { id: "other", get name() { return translate("其他工作台"); } }] as const;
+type MentionScope = typeof scopes[number]["id"];
+type MentionRow = { id: string; name: string; kind: "canvas" | "node" | "output"; available: boolean; description: string; dataType?: string; thumbnail?: { url: string; mimeType: string }; outputCount: number };
+const typeLabels: Record<string, string> = { STRING: "文本", INT: "整数", FLOAT: "数字", BOOLEAN: "布尔值", IMAGE: "图片", MASK: "遮罩", VIDEO: "视频", AUDIO: "音频", FILE: "文件" };
+const scope = ref<MentionScope>("current");
+const buttonVisible = ref(false);
+const visible = computed(() => props.active && !props.disabled && (buttonVisible.value || props.query !== undefined));
+const search = ref(props.query ?? "");
+const canvases = ref<{ id: string; name: string }[]>([]);
+const nodes = ref<MentionNode[]>([]);
+const outputs = ref<MentionOutput[]>([]);
+const selectedCanvas = ref<{ id: string; name: string }>();
+const selectedNode = ref<MentionNode>();
+const selectedOutputs = ref<string[]>([]);
+const activeIndex = ref(0);
+const listScrollbar = ref<HTMLElement | null>(null);
+const nextCursor = ref<string>();
+const loading = ref(false);
+const loadError = ref("");
+const selecting = ref(false);
+const selectionError = ref("");
+const popupHeight = ref(400);
+const popupElement = ref<HTMLElement>();
+const popupStyle = ref<CSSProperties>({});
+const clickOutsideExclude = computed(() => [props.editor, popupElement.value]);
+const canvasId = computed(() => scope.value === "current" ? props.currentCanvasId ?? sources.currentCanvasId() : selectedCanvas.value?.id);
+const listingCanvases = computed(() => scope.value === "other" && !selectedCanvas.value);
+const searchText = computed(() => search.value.trim().toLocaleLowerCase());
+const filteredCanvases = computed(() => canvases.value.filter(item => item.id !== (props.currentCanvasId ?? sources.currentCanvasId()) && `${item.name} ${item.id}`.toLocaleLowerCase().includes(searchText.value)));
+const filteredOutputs = computed(() => outputs.value.filter(item => `${item.name} ${item.preview}`.toLocaleLowerCase().includes(searchText.value)));
+const rows = computed<MentionRow[]>(() => {
+  if (listingCanvases.value) return filteredCanvases.value.map(item => ({ ...item, kind: "canvas", available: true, description: translate("工作台"), outputCount: 0 }));
+  if (selectedNode.value) return filteredOutputs.value.map(item => ({ ...item, kind: "output", dataType: item.dataType.toLocaleLowerCase(), description: typeLabels[item.dataType] ?? translate("数据"), outputCount: 0 }));
+  return nodes.value.map(item => ({ ...item, kind: "node", dataType: item.dataType?.toLocaleLowerCase(), description: typeLabels[item.dataType ?? ""] ?? translate("节点"), outputCount: item.outputCount }));
+});
+const listVirtualizer = useVirtualizer<HTMLElement, HTMLButtonElement>(computed(() => ({
+  count: rows.value.length,
+  getScrollElement: () => listScrollbar.value,
+  getItemKey: (index: number) => `${rows.value[index]!.kind}-${rows.value[index]!.id}`,
+  estimateSize: () => 52,
+  gap: 2,
+  overscan: 3,
+  enabled: visible.value,
+})));
+const visibleRows = computed(() => listVirtualizer.value.getVirtualItems().map(item => ({ row: rows.value[item.index]!, index: item.index, start: item.start })));
+const hasMore = computed(() => !listingCanvases.value && !selectedNode.value && !!nextCursor.value);
+const breadcrumb = computed(() => selectedNode.value ? [selectedCanvas.value?.name ?? translate("当前工作台"), selectedNode.value.name].join(" / ") : selectedCanvas.value?.name ?? "");
+const searchPlaceholder = computed(() => selectedNode.value ? "搜索该节点的输出" : listingCanvases.value ? "搜索其他工作台" : "搜索节点名称或 ID");
+const emptyText = computed(() => scope.value === "current" && !canvasId.value ? translate("打开工作台后即可提及节点输出") : search.value ? translate("没有找到匹配的内容") : selectedNode.value ? translate("该节点暂无可用输出") : listingCanvases.value ? translate("暂无其他工作台") : translate("当前工作台暂无节点"));
+let requestController: AbortController | undefined;
+let selectionController: AbortController | undefined;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+function openMenu() {
+  if (props.disabled || !props.active) return;
+  buttonVisible.value = true;
+}
+
+function closeMenu() {
+  if (!visible.value) return;
+  buttonVisible.value = false;
+  emit("dismiss");
+}
+
+function changeScope(value: MentionScope) {
+  if (scope.value === value) return;
+  scope.value = value;
+  selectedCanvas.value = undefined;
+  selectedNode.value = undefined;
+  search.value = "";
+}
+
+function goBack() {
+  if (selectedNode.value) selectedNode.value = undefined;
+  else selectedCanvas.value = undefined;
+  search.value = "";
+}
+
+async function loadList(append = false) {
+  requestController?.abort();
+  const controller = new AbortController();
+  requestController = controller;
+  loading.value = true;
+  loadError.value = "";
+  try {
+    if (listingCanvases.value) {
+      const result = await sources.canvases(controller.signal);
+      if (controller.signal.aborted) return;
+      canvases.value = result;
+    } else if (canvasId.value && selectedNode.value) {
+      const result = await sources.outputs({ canvasId: canvasId.value, nodeId: selectedNode.value.id, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      outputs.value = result;
+    } else if (canvasId.value) {
+      let result = await sources.nodes({ canvasId: canvasId.value, query: search.value, cursor: append ? nextCursor.value : undefined, signal: controller.signal });
+      while (!controller.signal.aborted && !result.items.length && result.nextCursor) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (controller.signal.aborted) return;
+        result = await sources.nodes({ canvasId: canvasId.value!, query: search.value, cursor: result.nextCursor, signal: controller.signal });
+      }
+      if (controller.signal.aborted) return;
+      nodes.value = append ? [...nodes.value, ...result.items] : result.items;
+      nextCursor.value = result.nextCursor;
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) loadError.value = error instanceof Error ? error.message : "加载失败，请重试";
+  } finally {
+    if (!controller.signal.aborted) loading.value = false;
+  }
+}
+
+function loadMore() {
+  void loadList(true);
+}
+
+async function chooseRow(row: MentionRow) {
+  if (!row.available || selecting.value) return;
+  selectionError.value = "";
+  if (row.kind === "canvas") {
+    selectedCanvas.value = { id: row.id, name: row.name };
+    search.value = "";
+    return;
+  }
+  if (row.kind === "output") {
+    selectedOutputs.value = selectedOutputs.value.includes(row.id) ? selectedOutputs.value.filter(id => id !== row.id) : [...selectedOutputs.value, row.id];
+    return;
+  }
+  if (row.kind === "node" && row.outputCount > 1) {
+    selectedNode.value = nodes.value.find(item => item.id === row.id);
+    search.value = "";
+    return;
+  }
+  const controller = new AbortController();
+  selectionController = controller;
+  selecting.value = true;
+  try {
+    const id = canvasId.value;
+    if (!id) return;
+    const result = await sources.outputs({ canvasId: id, nodeId: row.id, signal: controller.signal });
+    if (controller.signal.aborted) return;
+    const output = result.find(item => item.available);
+    if (!output) throw new Error("该节点输出已不可用，请重新选择");
+    const mention = await sources.selectCanvas({ canvasId: id, nodeId: row.id, outputId: output.id, signal: controller.signal });
+    if (controller.signal.aborted) return;
+    emit("select", [mention]);
+    closeMenu();
+  } catch (error) {
+    if (!controller.signal.aborted) selectionError.value = error instanceof Error ? error.message : "引用失败，请重试";
+  } finally {
+    if (!controller.signal.aborted) selecting.value = false;
+  }
+}
+
+async function confirmOutputs() {
+  if (!selectedNode.value || !canvasId.value || !selectedOutputs.value.length || selecting.value) return;
+  const controller = new AbortController();
+  selectionController = controller;
+  const id = canvasId.value;
+  const nodeId = selectedNode.value.id;
+  selecting.value = true;
+  selectionError.value = "";
+  try {
+    const mentions = await Promise.all(selectedOutputs.value.map(outputId => sources.selectCanvas({ canvasId: id, nodeId, outputId, signal: controller.signal })));
+    if (controller.signal.aborted) return;
+    emit("select", mentions);
+    closeMenu();
+  } catch (error) {
+    if (!controller.signal.aborted) selectionError.value = error instanceof Error ? error.message : "引用失败，请重试";
+  } finally {
+    if (!controller.signal.aborted) selecting.value = false;
+  }
+}
+
+function handleKeydown(event: KeyboardEvent): boolean {
+  if (!visible.value || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+    return true;
+  }
+  const target = event.target;
+  if (target instanceof HTMLElement && target.closest("button") && !target.closest(".mentionItem")) return false;
+  if (!["ArrowUp", "ArrowDown", "Enter"].includes(event.key)) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (loading.value || selecting.value || loadError.value || !rows.value.length) return true;
+  if (event.key === "Enter") {
+    void chooseRow(rows.value[activeIndex.value]!);
+    return true;
+  }
+  const direction = event.key === "ArrowDown" ? 1 : -1;
+  for (let step = 1; step <= rows.value.length; step++) {
+    const index = (activeIndex.value + direction * step + rows.value.length) % rows.value.length;
+    if (rows.value[index]?.available) {
+      activeIndex.value = index;
+      listVirtualizer.value.scrollToIndex(index, { align: "auto" });
+      break;
+    }
+  }
+  return true;
+}
+
+watch(() => props.query, query => { if (query !== undefined) search.value = query; });
+watch(visible, open => {
+  if (open) emit("open");
+  else buttonVisible.value = false;
+});
+watch([visible, () => props.editor], ([open, editor], _previous, onCleanup) => {
+  if (!open || !editor) return;
+  const input = editor.closest(".messageInput") ?? editor;
+  function updatePopupPosition() {
+    const bounds = input.getBoundingClientRect();
+    const above = Math.max(0, bounds.top - 16);
+    const below = Math.max(0, window.innerHeight - bounds.bottom - 16);
+    const openBelow = above < 220 && below > above;
+    const available = openBelow ? below : above;
+    const width = Math.min(bounds.width, Math.max(0, window.innerWidth - 16));
+    popupHeight.value = Math.min(420, available);
+    popupStyle.value = {
+      width: `${width}px`,
+      left: `${Math.max(8, Math.min(bounds.left, window.innerWidth - width - 8))}px`,
+      top: openBelow ? `${bounds.bottom + 8}px` : "auto",
+      bottom: openBelow ? "auto" : `${window.innerHeight - bounds.top + 8}px`,
+    };
+  }
+  const observer = new ResizeObserver(updatePopupPosition);
+  for (const element of [input, editor.closest(".agentConversation"), editor.closest(".floatingAgent")]) if (element) observer.observe(element);
+  window.addEventListener("resize", updatePopupPosition);
+  window.addEventListener("scroll", updatePopupPosition, true);
+  updatePopupPosition();
+  onCleanup(() => {
+    observer.disconnect();
+    window.removeEventListener("resize", updatePopupPosition);
+    window.removeEventListener("scroll", updatePopupPosition, true);
+  });
+}, { flush: "post" });
+watch([visible, scope, canvasId, selectedNode, () => props.directory], () => {
+  clearTimeout(searchTimer);
+  requestController?.abort();
+  selectionController?.abort();
+  selecting.value = false;
+  loading.value = false;
+  selectionError.value = "";
+  loadError.value = "";
+  nodes.value = [];
+  outputs.value = [];
+  canvases.value = [];
+  selectedOutputs.value = [];
+  nextCursor.value = undefined;
+  if (!visible.value) return;
+  loading.value = true;
+  searchTimer = setTimeout(() => void loadList(), search.value ? 180 : 0);
+}, { immediate: true });
+watch(search, () => {
+  if (!visible.value || listingCanvases.value || selectedNode.value) return;
+  clearTimeout(searchTimer);
+  requestController?.abort();
+  selectionController?.abort();
+  selecting.value = false;
+  selectionError.value = "";
+  loadError.value = "";
+  nodes.value = [];
+  nextCursor.value = undefined;
+  loading.value = true;
+  searchTimer = setTimeout(() => void loadList(), search.value ? 180 : 0);
+});
+watch(rows, async (items, previous) => {
+  const previousId = previous[activeIndex.value]?.id;
+  const retainedIndex = items.findIndex(item => item.id === previousId);
+  activeIndex.value = retainedIndex >= 0 ? retainedIndex : Math.max(0, items.findIndex(item => item.available));
+  if (retainedIndex >= 0 || !items.length) return;
+  await nextTick();
+  listVirtualizer.value.scrollToIndex(activeIndex.value, { align: "start" });
+});
+watch([visible, visibleRows, activeIndex, loading], async () => {
+  await nextTick();
+  const editor = props.editor?.querySelector('[role="textbox"]');
+  if (visible.value) {
+    editor?.setAttribute("aria-haspopup", "listbox");
+    editor?.setAttribute("aria-expanded", "true");
+    editor?.setAttribute("aria-controls", listId);
+    const id = `${listId}-${activeIndex.value}`;
+    if (!loading.value && document.getElementById(id)) {
+      editor?.setAttribute("aria-activedescendant", id);
+    } else editor?.removeAttribute("aria-activedescendant");
+  } else if (editor?.getAttribute("aria-controls") === listId) {
+    editor.setAttribute("aria-expanded", "false");
+    editor.removeAttribute("aria-activedescendant");
+  }
+});
+onBeforeUnmount(() => {
+  clearTimeout(searchTimer);
+  requestController?.abort();
+  selectionController?.abort();
+});
+defineExpose({ handleKeydown, openMenu, closeMenu });
+</script>
+
+<style lang="scss" scoped>
+.mentionMenu {
+  flex-shrink: 0;
+
+  &.mentionOverlay { position: fixed; z-index: var(--uiZPopover); font-size: var(--uiFontBodySm); }
+
+  .mentionButton { width: 24px; height: 24px; padding: 0; }
+
+  .mentionPopup {
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 0;
+    border-radius: var(--uiRadiusLg);
+    background: var(--uiGlassMenu);
+    box-shadow: var(--uiShadowFloat);
+    -webkit-backdrop-filter: blur(24px) saturate(160%);
+    backdrop-filter: blur(24px) saturate(160%);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--uiTextPrimary);
+
+    .mentionScroll {
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .mentionHeader { display: flex; align-items: center; justify-content: space-between; padding: var(--uiSpace8) var(--uiSpace10) 0; font-size: var(--uiFontBodySm); }
+    .mentionScopes {
+      display: flex;
+      gap: var(--uiSpace2);
+      padding: var(--uiSpace6) var(--uiMenuItemPaddingX);
+
+      button {
+        flex: 1;
+        min-width: 0;
+        padding: var(--uiSpace6) var(--uiSpace4);
+        border: 0;
+        border-radius: var(--uiRadiusFull);
+        background: transparent;
+        color: var(--uiTextSecondary);
+        font: inherit;
+        font-size: var(--uiFontLabel);
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background-color var(--uiDurationFast) var(--uiEaseStandard), color var(--uiDurationFast) var(--uiEaseStandard);
+
+        &:hover { background: var(--uiFillSubtle); color: var(--uiTextPrimary); }
+        &.selected { background: var(--uiFillStrong); color: var(--uiTextPrimary); }
+        &:focus-visible { outline: none; background: var(--uiFocusPlate); color: var(--uiTextPrimary); }
+      }
+    }
+    .mentionBreadcrumb {
+      display: flex;
+      align-items: center;
+      gap: var(--uiSpace4);
+      padding: 0 var(--uiSpace8) var(--uiSpace4);
+      font-size: var(--uiFontLabel);
+
+      span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    }
+    .mentionSearch { padding: 0 var(--uiMenuItemPaddingX) var(--uiSpace8); }
+    .mentionList {
+      display: flex;
+      flex-direction: column;
+      gap: var(--uiSpace2);
+      padding: 0 var(--uiSpace6) var(--uiSpace6);
+
+      .mentionStatus {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: var(--uiSpace4);
+        padding: var(--uiSpace20) var(--uiSpace10);
+        color: var(--uiTextSecondary);
+        font-size: var(--uiFontLabel);
+        overflow-wrap: anywhere;
+
+        .mentionRetry { color: var(--uiBrandText); }
+      }
+      .mentionRows {
+        position: relative;
+
+        .mentionItem {
+          position: absolute;
+          top: 0;
+          left: 0;
+          display: flex;
+          align-items: center;
+          gap: var(--uiSpace8);
+          width: 100%;
+          height: 52px;
+          box-sizing: border-box;
+          padding: var(--uiSpace8) var(--uiMenuItemPaddingX);
+          border: 0;
+          border-radius: var(--uiRadiusMd);
+          background: transparent;
+          color: var(--uiTextPrimary);
+          text-align: left;
+          font: inherit;
+          cursor: pointer;
+          transition: background-color var(--uiDurationFast) var(--uiEaseStandard);
+
+          &.checked { background: var(--uiFillSubtle); }
+          &.active { background: var(--uiFillDefault); }
+          &.active.checked { background: var(--uiFillDefault); }
+          &:focus-visible { outline: none; }
+          &.unavailable { opacity: 0.5; cursor: not-allowed; }
+          .mentionContent {
+            display: flex;
+            flex: 1;
+            flex-direction: column;
+            gap: var(--uiSpace2);
+            min-width: 0;
+
+            .mentionName, .mentionDescription { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            .mentionName { font-size: var(--uiFontBodySm); }
+            .mentionDescription { color: var(--uiTextSecondary); font-size: var(--uiFontCaption); }
+          }
+          .mentionState { flex-shrink: 0; font-size: var(--uiFontCaption); color: var(--uiTextSecondary); }
+          .mentionArrow { flex-shrink: 0; color: var(--uiTextSecondary); }
+          .mentionCheck {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            width: 16px;
+            height: 16px;
+            border: 1px solid var(--uiBorderControl);
+            border-radius: 4px;
+
+            &.selected { background: var(--uiAccent); border-color: var(--uiAccent); color: var(--uiOnAccent); }
+          }
+        }
+      }
+      .mentionMore { width: 100%; font-size: var(--uiFontLabel); }
+    }
+    .mentionFooter { display: flex; align-items: center; justify-content: space-between; gap: var(--uiSpace6); min-height: 34px; padding: var(--uiSpace6) var(--uiSpace10); border-top: 1px solid var(--uiBorderSubtle); color: var(--uiTextSecondary); font-size: var(--uiFontCaption); }
+    .mentionError { padding: 0 var(--uiSpace10) var(--uiSpace8); color: var(--uiDangerText); font-size: var(--uiFontLabel); overflow-wrap: anywhere; }
+  }
+}
+</style>

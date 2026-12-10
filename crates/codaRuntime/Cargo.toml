@@ -1,0 +1,99 @@
+[package]
+name = "coda-runtime"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = ["bot", "work", "harness", "science", "news", "remoteDesktop"]
+bot = ["docsSession", "docsPpt", "coda-docs/full"]
+work = ["dep:coda-work", "docsSession", "docsPpt", "coda-docs/full"]
+harness = ["dep:coda-harness", "coda-core/harnessSsh"]
+science = ["dep:coda-science", "docsSession", "coda-docs/pdf", "coda-docs/word"]
+docsSession = ["coda-docs/session", "coda-docs/word", "coda-docs/excel"]
+docsPpt = ["coda-docs/ppt"]
+remoteDesktop = ["coda-core/remoteDesktop"]
+news = ["dep:coda-news"]
+
+[build-dependencies]
+coda-bundler = { path = "../codaBundler" }
+serde_json = "1"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["json"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iana-time-zone = "0.1"
+coda-contracts = { path = "../codaContracts" }
+coda-core = { path = "../codaCore", features = ["desktopAccount", "gateway", "lanTls", "offlineProviders", "storage"] }
+coda-docs = { path = "../codaDocs", default-features = false, features = ["read"] }
+coda-harness = { path = "../codaHarness", optional = true }
+coda-host = { path = "../codaHost" }
+coda-kernel = { path = "../codaKernel" }
+coda-news = { path = "../codaNews", optional = true }
+coda-plugin-host = { path = "../codaPluginHost" }
+coda-science = { path = "../codaScience", optional = true }
+coda-work = { path = "../codaWork", optional = true }
+dunce = "1"
+encoding_rs = "0.8"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "service", "tokio"] }
+icu_normalizer = "2"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+parking_lot = "0.12"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+ring = "0.17"
+rmcp = { version = "3.12", default-features = false, features = ["client", "reqwest-tls-no-provider", "server", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+rquickjs = "0.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
+ryu-js = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+similar = "2.7"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = { version = "1", features = ["serde"] }
+# 外部 MCP 客户端（N3-A）。TLS 用 ring 加系统证书库，避免引入需要额外工具链的 aws-lc。
+crc32fast = "1"
+flate2 = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+icu_collator = "2"
+icu_locale_core = "2"
+# 设置保存的 Draft-7 input JSON Schema 校验（N4-D），复用锁文件中已有版本。
+jsonschema = { version = "0.62", default-features = false }
+# N2-D：v2 插件构建器（解析、AST 扫描、去类型、代码生成）与严格 SemVer 比较。
+oxc = { version = "0.160", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+semver = "1"
+
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
+coda-core = { path = "../codaCore", features = ["supervisor"] }
+coda-docs = { path = "../codaDocs", features = ["desktopWorker"] }
+rmcp = { version = "3.12", default-features = false, features = ["transport-io"] }
+tokio = { version = "1", features = ["io-std", "signal"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+# 两个移动平台均无预生成的 QuickJS 绑定，构建时使用目标 SDK 的头文件。
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { version = "0.12", features = ["bindgen"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Threading"] }

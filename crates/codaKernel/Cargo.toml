@@ -1,0 +1,25 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "coda-kernel"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+coda = { git = "https://github.com/Waitforw1nd/codacli", rev = "2381563d8a675c12f0bf6eba01a55216acf8a7c0", default-features = false }
+coda-protocol = { git = "https://github.com/Waitforw1nd/codacli", rev = "2381563d8a675c12f0bf6eba01a55216acf8a7c0" }
+coda-contracts = { path = "../codaContracts" }
+coda-core = { path = "../codaCore", features = ["model", "storage", "offlineProviders"] }
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+zeroize = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+jsonschema = { version = "0.62", default-features = false }
+parking_lot = "0.12"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+uuid = { version = "1", features = ["v4"] }

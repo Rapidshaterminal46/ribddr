@@ -1,0 +1,83 @@
+{
+  "name": "coda",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Coda Bot 是面向个人的 AI 创作助手：与 Coda 对话，或在 Work 工作台用画布和 Agent 完成文本、图片、视频、音频与音乐创作。",
+  "author": "ZASENJC <hello@codabot.app>",
+  "license": "MIT",
+  "homepage": "https://github.com/ZASENJC/codabot",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZASENJC/codabot"
+  },
+  "bugs": {
+    "url": "https://github.com/ZASENJC/codabot/issues",
+    "email": "hello@codabot.app"
+  },
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "patchedDependencies": {
+    "@vue-flow/core@1.48.2": "patches/vueFlowCore.patch"
+  },
+  "overrides": {
+    "@hono/node-server": "^2.1.3",
+    "body-parser": "^2.4.0",
+    "dompurify": "3.4.17",
+    "fast-uri": "^3.1.9",
+    "follow-redirects": "^1.16.2",
+    "hono": "^4.13.11",
+    "katex": "^0.18.2",
+    "proxy-addr": "^2.0.8",
+    "qs": "^6.16.1",
+    "re2js": "^2.8.7",
+    "source-map-js": "^1.2.2",
+    "vite": "8.2.4",
+    "zod": "^4.6.6"
+  },
+  "workspaces": [
+    "apps/desktop/*",
+    "apps/lite/*",
+    "apps/site",
+    "packages/*",
+    "packages/nodes/*",
+    "packages/teams/*",
+    "packages/ext/*"
+  ],
+  "scripts": {
+    "map": "bun docs/featureMap.ts",
+    "dev": "bun run dev:desktop",
+    "dev:web": "bun run --cwd apps/desktop/web dev",
+    "dev:webWorkbench": "bun run --cwd apps/desktop/web dev:web",
+    "build:webWorkbench": "bun run --cwd apps/desktop/web build:web",
+    "dev:liteServer": "bun run --cwd apps/lite/server dev",
+    "build:liteServer": "bun run --cwd apps/lite/server build",
+    "dev:server": "bun run dev:desktop",
+    "dev:desktop": "bun run --cwd apps/desktop/shell dev",
+    "dev:plugins": "NODE_ENV=dev bun run --filter './packages/nodes/*' --filter './packages/ext/*' --filter './packages/teams/*' build",
+    "dev:updateServer": "bun run --cwd apps/desktop/updateServer dev",
+    "start:updateServer": "bun run --cwd apps/desktop/updateServer start",
+    "publish:update": "bun run apps/desktop/updateServer/scripts/publish.ts",
+    "build": "bun run build:desktop",
+    "package": "bun run package:desktop",
+    "build:nodes": "bun -e \"import { rmSync } from '@coda/file'; import { resolve } from 'node:path'; rmSync(resolve('build/nodes'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/nodes/*' build",
+    "create:ext": "bun packages/extScaffold/create.ts",
+    "build:ext": "bun -e \"import { rmSync } from '@coda/file'; import { resolve } from 'node:path'; rmSync(resolve('build/ext'), { recursive: true, force: true });\" && NODE_ENV=production bun run --filter './packages/ext/*' build",
+    "build:ios": "cargo run --locked -p coda-ios --bin iosRelease --",
+    "build:desktop": "bun run --cwd apps/desktop/shell build",
+    "build:teams": "NODE_ENV=production bun run --filter './packages/teams/*' build",
+    "package:desktop": "bun run --cwd apps/desktop/shell package",
+    "install:linux": "bash apps/desktop/shell/scripts/installLinux.sh",
+    "release:desktop": "bun run apps/desktop/shell/scripts/release.ts",
+    "sign:update": "bun run apps/desktop/shell/scripts/signUpdate.ts",
+    "version": "bun run apps/desktop/shell/scripts/version.ts",
+    "typecheck": "bun run --filter '@coda/*' typecheck"
+  },
+  "devDependencies": {
+    "@coda/file": "workspace:*",
+    "@types/bun": "^1.4.2",
+    "@types/postcss-pxtorem": "^6.1.0",
+    "postcss": "^8.5.28",
+    "postcss-pxtorem": "^6.1.0",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "@coda/team-storyboard",
+  "version": "0.0.1",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "bun build.ts", "typecheck": "tsc" },
+  "devDependencies": { "@coda/teams-scaffold": "workspace:*" }
+}

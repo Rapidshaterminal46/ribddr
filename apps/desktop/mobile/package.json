@@ -1,0 +1,15 @@
+{
+  "name": "@coda/mobile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "bun scripts/prepare.ts",
+    "build": "bun scripts/build.ts",
+    "build:tauri:ios": "bun scripts/buildTauriIos.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@coda/file": "workspace:*",
+    "@coda/web": "workspace:*"
+  }
+}

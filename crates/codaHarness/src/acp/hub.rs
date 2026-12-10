@@ -1,0 +1,4046 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+//! 应用级 `AcpHub`：每个供应商（`AcpVendor`）一个中枢，按工程目录隔离托管该供应商的 ACP 连接（官方 `agy acp`、`dsh acp`，
+//! 子进程 `cwd` 绑定为各自工程目录），管理会话状态、历史回放、权限/提问挂起回执与单条多路复用事件流。
+
+mod session;
+use session::{EarlySessionUpdates, SessionState, Settlement, turnEvent};
+use super::AcpError;
+use super::inject::{InjectOptions, McpInjector};
+use super::vendor::{AcpVendor, AcpVendorId, LaunchSpec, VendorFeatures, VendorProbe, clientName};
+use crate::quota::AccountQuota;
+use super::api::{
+    AcpAgentCapabilities, AcpAuthMethod, AcpAuthRequest, AcpAuthResponse, AcpAuthState,
+    AcpCloseSessionRequest, AcpConfigOption, AcpCreateSessionRequest,
+    AcpElicitReplyRequest, AcpElicitRequest, AcpListSessionsRequest, AcpListSessionsResponse,
+    AcpMessage, AcpOpenSessionRequest,
+    AcpPermissionReplyRequest, AcpPermissionRequest, AcpPromptCapabilities, AcpPromptRequest, AcpPromptResponse, AcpSessionDetail,
+    AcpSetConfigRequest, AcpSetConfigResponse, AcpSettings, AcpSettingsUpdateRequest,
+    AcpSessionSummary, AcpStatusResponse, AcpStreamEvent, AcpTierInfo,
+    AcpRouterState, AcpRouterStatus, AcpVersionCheck,
+};
+use super::api::AcpLiveKind;
+use super::dshHost::{DshLiveEvent, DshLiveKind, DshPluginEvent};
+use super::{agyLog, dshLog};
+use super::timestamp::nowMs;
+use super::dshRouter::{Change, RouterEntry, RouterView, fullAccessPreset, workspacePreset};
+use super::mapper::{
+    isAuthRequiredError, isModeOption, isReadableHistoryUpdate, parseConfigOptions, parseElicitRequest,
+    parseInitializeResult, parsePermissionRequest, parseSessionList, parseSessionOptions, parseTierInfo,
+    parseUsage,
+};
+use super::prompt::buildPromptBlocks;
+use super::protocol::{AcpConnection, InboundMessage, JsonRpcError};
+use crate::validateCodingDirectory;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc, watch};
+use uuid::Uuid;
+
+const initTimeout: Duration = Duration::from_secs(20);
+const rpcTimeout: Duration = Duration::from_secs(30);
+const authTimeout: Duration = Duration::from_secs(300);
+// 每条事件流最多排队的行数：流式输出时增量很密，页面忙（切换工程、渲染长对话）的一两秒里容易积压上百条。
+const streamChannelCapacity: usize = 4096;
+// ACT: 较早的 agy（1.5.14 及以前）在后台命令还在跑时就结束回合，命令跑完后自己醒来接着输出，这段输出没有开始与结束信号，
+// 安静这么久才算它说完。上限：中途停顿超过这个时长时后台运行态会先收起、再有输出时重新亮起；ACP 有了空闲信号后改用信号。
+const autonomousQuiet: Duration = Duration::from_secs(15);
+
+/// 打开事件流后的句柄；页面断开时调用 `AcpHub::closeStream(&streamId)` 释放。
+pub struct AcpEventStream {
+    pub streamId: String,
+    pub lines: mpsc::Receiver<Bytes>,
+}
+
+struct PendingPermission {
+    request: AcpPermissionRequest,
+    rpcId: Value,
+    conn: Arc<AcpConnection>,
+}
+
+struct PendingElicit {
+    request: AcpElicitRequest,
+    rpcId: Value,
+    conn: Arc<AcpConnection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpPulseRunningSession {
+    pub sessionId: String,
+    pub directory: String,
+    pub title: String,
+    pub startedAtMs: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpPulsePendingItem {
+    pub kind: &'static str,
+    pub requestId: String,
+    pub sessionId: String,
+    pub directory: String,
+    pub title: String,
+    pub toolName: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AcpPulseSnapshot {
+    /// 快照所属的供应商（`agy` / `dsh`），脉搏条跳转时据此选中枢。
+    pub vendor: &'static str,
+    pub running: Vec<AcpPulseRunningSession>,
+    pub pending: Vec<AcpPulsePendingItem>,
+}
+
+struct RuntimeMeta {
+    probe: Option<VendorProbe>,
+    agentName: Option<String>,
+    agentVersion: Option<String>,
+    authState: AcpAuthState,
+    authMethods: Vec<AcpAuthMethod>,
+    tier: Option<AcpTierInfo>,
+    promptCapabilities: AcpPromptCapabilities,
+    capabilities: AcpAgentCapabilities,
+    supportsSystemPromptAppend: bool,
+    launchArgs: Vec<String>,
+    lastError: Option<(Option<String>, String)>,
+}
+
+impl Default for RuntimeMeta {
+    fn default() -> Self {
+        Self {
+            probe: None,
+            agentName: None,
+            agentVersion: None,
+            authState: AcpAuthState::Unknown,
+            authMethods: Vec::new(),
+            tier: None,
+            promptCapabilities: AcpPromptCapabilities::default(),
+            capabilities: AcpAgentCapabilities::default(),
+            supportsSystemPromptAppend: false,
+            launchArgs: Vec::new(),
+            lastError: None,
+        }
+    }
+}
+
+enum ConnSlot {
+    Connecting(watch::Receiver<bool>),
+    Ready(Arc<AcpConnection>),
+}
+
+impl ConnSlot {
+    fn aliveConn(&self) -> Option<&Arc<AcpConnection>> {
+        match self {
+            Self::Ready(conn) if !conn.isClosed() => Some(conn),
+            _ => None,
+        }
+    }
+
+    fn isSameConnecting(&self, rx: &watch::Receiver<bool>) -> bool {
+        matches!(self, Self::Connecting(cur) if cur.same_channel(rx))
+    }
+}
+
+/// 按规范化工程目录隔离的 `agy acp` 连接池（仅由短同步锁保护，不在持锁期间执行 I/O 或 RPC）：
+/// - `workspaces`：每个工程目录对应独立 `agy acp` 子进程（启动 `cwd` 即该工程目录），
+///   避免 `agy` 在单进程内跨工程累积 Active Workspaces 或将宿主启动目录混入工作区与规则；
+/// - `control`：仅在尚无活跃工程连接时承接无目录管理请求（`status` / `authenticate` / `listSessions`），
+///   绝不承载具体工程的 `session/new` 或 `session/load`。
+#[derive(Default)]
+struct ConnPool {
+    workspaces: HashMap<String, ConnSlot>,
+    control: Option<ConnSlot>,
+    controlUsers: usize,
+}
+
+impl ConnPool {
+    fn hasAlive(&self) -> bool {
+        self.workspaces.values().any(|s| s.aliveConn().is_some())
+            || self.control.as_ref().is_some_and(|s| s.aliveConn().is_some())
+    }
+
+    fn anyAliveWorkspace(&self) -> Option<Arc<AcpConnection>> {
+        self.workspaces.values().find_map(|s| s.aliveConn().cloned())
+    }
+
+    fn hasAliveWorkspace(&self) -> bool {
+        self.workspaces.values().any(|s| s.aliveConn().is_some())
+    }
+
+    fn takeReadyControl(&mut self) -> Option<Arc<AcpConnection>> {
+        match self.control {
+            Some(ConnSlot::Ready(_)) => match self.control.take() {
+                Some(ConnSlot::Ready(conn)) => Some(conn),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn removeConn(&mut self, target: &Arc<AcpConnection>) -> bool {
+        let mut removed = false;
+        if matches!(&self.control, Some(ConnSlot::Ready(c)) if Arc::ptr_eq(c, target)) {
+            self.control = None;
+            removed = true;
+        }
+        let before = self.workspaces.len();
+        self.workspaces
+            .retain(|_, slot| !matches!(slot, ConnSlot::Ready(c) if Arc::ptr_eq(c, target)));
+        if self.workspaces.len() != before {
+            removed = true;
+        }
+        removed
+    }
+
+    fn takeAll(&mut self) -> Vec<Arc<AcpConnection>> {
+        let mut list = Vec::with_capacity(self.workspaces.len() + 1);
+        if let Some(ConnSlot::Ready(ctrl)) = self.control.take() {
+            list.push(ctrl);
+        }
+        for (_, slot) in self.workspaces.drain() {
+            if let ConnSlot::Ready(conn) = slot {
+                list.push(conn);
+            }
+        }
+        list
+    }
+}
+
+/// 异步在阻塞池关闭单条连接，避免在持锁或 Tokio worker 线程上阻塞等待进程退出与线程 join。
+fn spawnShutdown(conn: Arc<AcpConnection>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || conn.shutdown());
+    } else {
+        conn.shutdown();
+    }
+}
+
+/// 借用 `control` 连接期间的在途守卫：既阻止在途认证/探测时被顺手回收，
+/// 又在最后一位借用者释放且已有活跃工程连接时立即退休闲置的 `control` 进程。
+struct ControlGuard {
+    hub: Arc<AcpHub>,
+}
+
+impl ControlGuard {
+    fn new(hub: Arc<AcpHub>) -> Self {
+        Self { hub }
+    }
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        let retired = {
+            let mut pool = self.hub.conns.lock();
+            pool.controlUsers = pool.controlUsers.saturating_sub(1);
+            if pool.controlUsers == 0 && pool.hasAliveWorkspace() {
+                pool.takeReadyControl()
+            } else {
+                None
+            }
+        };
+        if let Some(ctrl) = retired {
+            spawnShutdown(ctrl);
+        }
+    }
+}
+
+/// 连接占位守卫：确保 `spawnConnected` 失败或所在 Future 被取消时，及时撤回 `Connecting` 槽位并唤醒等待方。
+struct ConnectingGuard {
+    hub: Arc<AcpHub>,
+    workspaceKey: Option<String>,
+    tx: watch::Sender<bool>,
+    rx: watch::Receiver<bool>,
+    committed: bool,
+}
+
+impl ConnectingGuard {
+    fn new(
+        hub: Arc<AcpHub>,
+        workspaceKey: Option<String>,
+        tx: watch::Sender<bool>,
+        rx: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            hub,
+            workspaceKey,
+            tx,
+            rx,
+            committed: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.committed = true;
+        let _ = self.tx.send(true);
+    }
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        {
+            let mut pool = self.hub.conns.lock();
+            match &self.workspaceKey {
+                Some(key) => {
+                    if pool.workspaces.get(key).is_some_and(|s| s.isSameConnecting(&self.rx)) {
+                        pool.workspaces.remove(key);
+                    }
+                }
+                None => {
+                    if pool.control.as_ref().is_some_and(|s| s.isSameConnecting(&self.rx)) {
+                        pool.control = None;
+                    }
+                }
+            }
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
+/// 启动守卫：确保 `spawnConnected` 在 `initialize` 握手完成前失败或所属 Future 被取消时，
+/// 同步清理覆盖层与模型桥登记，并经阻塞池异步关闭可能已启动的子进程。
+struct SpawnGuard {
+    hub: Arc<AcpHub>,
+    spec: Option<LaunchSpec>,
+    conn: Option<Arc<AcpConnection>>,
+}
+
+impl SpawnGuard {
+    fn new(hub: Arc<AcpHub>, spec: LaunchSpec) -> Self {
+        Self {
+            hub,
+            spec: Some(spec),
+            conn: None,
+        }
+    }
+
+    fn setConn(&mut self, conn: Arc<AcpConnection>) {
+        self.conn = Some(conn);
+    }
+
+    fn disarm(&mut self) -> Option<LaunchSpec> {
+        self.conn = None;
+        self.spec.take()
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            spawnShutdown(conn);
+        }
+        if let Some(spec) = self.spec.take() {
+            self.hub.releaseSpec(&spec);
+        }
+    }
+}
+
+const maxHistoryProbes: usize = 512;
+const maxSessionLoadLocks: usize = 256;
+const maxEarlyUpdates: usize = 64;
+const earlyUpdateTtl: Duration = Duration::from_secs(60);
+/// `dsh` 的 `session/list` 每页约 100 条，列会话最多翻这么多页。
+const maxListPages: usize = 20;
+const maxHiddenSessions: usize = 512;
+/// 按工程目录保留的空闲活跃 worker 上限（开启 `--process-per-session` 时回收最久未访问的只读旧会话，内存记录保留）。
+const maxWarmSessionsPerWorkspace: usize = 4;
+const probeLoadTimeout: Duration = Duration::from_secs(10);
+const probeCloseTimeout: Duration = Duration::from_secs(5);
+const usageCacheTtlMs: i64 = 30_000;
+/// 新建 / 续接 `dsh` 会话后最多等多久，让模型路由插件连上并报出权限预设（超时就照常返回，预设随事件补上）。
+const routerWait: Duration = Duration::from_secs(3);
+
+struct ProbeEntry {
+    sawHistory: bool,
+    rx: watch::Receiver<bool>,
+}
+
+/// 探测守卫：确保只读历史探测结束、取消或失败时及时移出 `probingSessions` 并唤醒等待的 `openSession`。
+struct ProbeGuard {
+    hub: Arc<AcpHub>,
+    sessionId: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        self.hub.probingSessions.lock().remove(&self.sessionId);
+        let _ = self.tx.send(true);
+    }
+}
+
+/// 在途新建/分叉会话守卫：标记该连接正在等待 `session/new` 或 `session/fork` 返回，
+/// 允许 `handleSessionUpdate` 暂存先于结果帧到达的初始化与配置通知；全部在途创建结束后清理该连接残留暂存。
+struct PendingCreationGuard {
+    hub: Arc<AcpHub>,
+    connPtr: usize,
+}
+
+impl PendingCreationGuard {
+    fn new(hub: Arc<AcpHub>, conn: &Arc<AcpConnection>) -> Self {
+        let connPtr = Arc::as_ptr(conn) as usize;
+        {
+            let mut creating = hub.creatingConns.lock();
+            *creating.entry(connPtr).or_insert(0) += 1;
+        }
+        Self { hub, connPtr }
+    }
+}
+
+impl Drop for PendingCreationGuard {
+    fn drop(&mut self) {
+        let mut early = self.hub.earlyUpdates.lock();
+        let mut creating = self.hub.creatingConns.lock();
+        let empty = match creating.get_mut(&self.connPtr) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                creating.remove(&self.connPtr);
+                true
+            }
+            None => true,
+        };
+        if empty {
+            early.retain(|_, item| item.connPtr != self.connPtr);
+        }
+    }
+}
+
+/// 同一会话的加载和关闭串行，不同会话互不等待。各内核独立持有锁表。
+#[derive(Default)]
+pub(crate) struct SessionLoadLocks {
+    locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl SessionLoadLocks {
+    pub(crate) fn get(&self, sessionId: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock();
+        if let Some(existing) = locks.get(sessionId).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if locks.len() >= maxSessionLoadLocks {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(sessionId.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+pub struct AcpHub {
+    vendor: Arc<dyn AcpVendor>,
+    /// 供应商能力声明（构造时取一次，之后不变）。
+    features: VendorFeatures,
+    harnessDir: PathBuf,
+    clientVersion: String,
+    settings: Mutex<AcpSettings>,
+    meta: Mutex<RuntimeMeta>,
+    conns: Mutex<ConnPool>,
+    sessions: Mutex<HashMap<String, SessionState>>,
+    /// 回合开始、断连收尾、ACP 通知与实时分片共用一把排序锁，状态变更和广播保持同序。
+    /// 总在会话锁之前获取，释放会话锁后再广播，磁盘与进程操作留在排序锁外。
+    liveOrder: Mutex<()>,
+    /// 记录经 Coda Harness 创建/打开的会话归属目录（仅非机密索引）。
+    sessionDirs: Mutex<HashMap<String, String>>,
+    /// 用户主动从左栏移除的 ACP 会话 ID（仅非机密索引，防止外部会话在下次刷新时重新出现）。
+    hiddenSessions: Mutex<HashSet<String>>,
+    /// 只读历史可读性探测缓存：`sessionId -> (updatedAt, hasReadableHistory)`。
+    historyProbes: Mutex<HashMap<String, (String, bool)>>,
+    /// 当前正在执行只读历史探测的会话；期间其 `session/update` 通知不写入 `sessions`、不向外广播。
+    probingSessions: Mutex<HashMap<String, ProbeEntry>>,
+    pendingPermissions: Mutex<HashMap<String, PendingPermission>>,
+    pendingElicitations: Mutex<HashMap<String, PendingElicit>>,
+    streams: Mutex<HashMap<String, mpsc::Sender<Bytes>>>,
+    /// 远程工具包注入实现（由宿主装配；未装配时照常传空 `mcpServers`）。
+    injector: Mutex<Option<Arc<dyn McpInjector>>>,
+    /// 官方 `agy usage --json` 内存额度缓存（仅驻留内存，不落盘；只有提供额度的供应商用）。
+    usageCache: Mutex<Option<AccountQuota>>,
+    /// 串行化额度刷新请求，避免连点同时拉起多个 `agy usage` 子进程。
+    usageLock: tokio::sync::Mutex<()>,
+    /// 按 `sessionId` 串行化打开、就绪检查与关闭操作，防止并发重复回放、授权覆盖与 `dsh` 误关在途会话。
+    sessionLoadLocks: SessionLoadLocks,
+    /// `session/new` / `session/fork` 在途创建计数（`connPtr -> count`）；锁序为 `liveOrder -> sessions -> earlyUpdates -> creatingConns`。
+    creatingConns: Mutex<HashMap<usize, usize>>,
+    /// `session/new` / `session/fork` 返回前到达的未知会话初始化/配置类通知暂存（上限 `maxEarlyUpdates`、TTL `earlyUpdateTtl`）。
+    earlyUpdates: Mutex<HashMap<String, EarlySessionUpdates>>,
+    /// `dsh` 模型路由插件的进程级状态：模型桥登记号 -> 该进程（工程目录连接）。只在锁内读写、不跨锁持有，
+    /// 且持有它时不再去拿 `sessions`（先拷出快照再动会话表）。
+    routers: Mutex<HashMap<String, RouterEntry>>,
+    /// 登记表有变化时唤醒等待插件就绪的新建 / 续接流程。
+    routerWake: Notify,
+}
+
+impl AcpHub {
+    pub fn botInputCapabilities(&self) -> AcpPromptCapabilities {
+        self.meta.lock().promptCapabilities.clone()
+    }
+
+    /// 单聊独占的进程使用宿主本轮权限，不持久化，也不读取 Harness 权限预设。
+    pub fn forBot(root: PathBuf, version: &str, full: bool) -> Arc<Self> {
+        let hub = Self::new(root, version, Arc::new(super::agy::AgyVendor));
+        {
+            let mut settings = hub.settings.lock();
+            settings.fullAccess = full;
+        }
+        hub
+    }
+
+    /// 创建指定供应商的中枢；持久化文件按供应商分开（`agy` 沿用 `acp*.json`，`dsh` 用 `dsh*.json`）。
+    pub fn new(
+        harnessDir: PathBuf,
+        clientVersion: impl Into<String>,
+        vendor: Arc<dyn AcpVendor>,
+    ) -> Arc<Self> {
+        let prefix = vendor.id().filePrefix();
+        let settings = loadSettings(&harnessDir, prefix);
+        let sessionDirs = loadSessionDirs(&harnessDir, prefix);
+        let hiddenSessions = loadHiddenSessions(&harnessDir, prefix);
+        let launchArgs = vendor.previewArgs(&settings);
+        let meta = RuntimeMeta {
+            launchArgs,
+            ..Default::default()
+        };
+        let hub = Arc::new(Self {
+            features: vendor.features(),
+            vendor,
+            harnessDir,
+            clientVersion: clientVersion.into(),
+            settings: Mutex::new(settings),
+            meta: Mutex::new(meta),
+            conns: Mutex::new(ConnPool::default()),
+            sessions: Mutex::new(HashMap::new()),
+            liveOrder: Mutex::new(()),
+            sessionDirs: Mutex::new(sessionDirs),
+            hiddenSessions: Mutex::new(hiddenSessions),
+            historyProbes: Mutex::new(HashMap::new()),
+            probingSessions: Mutex::new(HashMap::new()),
+            pendingPermissions: Mutex::new(HashMap::new()),
+            pendingElicitations: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            injector: Mutex::new(None),
+            usageCache: Mutex::new(None),
+            usageLock: tokio::sync::Mutex::new(()),
+            sessionLoadLocks: SessionLoadLocks::default(),
+            creatingConns: Mutex::new(HashMap::new()),
+            earlyUpdates: Mutex::new(HashMap::new()),
+            routers: Mutex::new(HashMap::new()),
+            routerWake: Notify::new(),
+        });
+        // 上次运行遗留的覆盖层（含一次性引导令牌）先清掉，再把插件事件的接收器交给供应商。
+        hub.vendor.sweepStale();
+        let weak = Arc::downgrade(&hub);
+        hub.vendor.setPluginSink(Arc::new(move |ticket, event| {
+            if let Some(hub) = weak.upgrade() {
+                hub.onPluginEvent(ticket, event);
+            }
+        }));
+        hub
+    }
+
+    /// 装配远程/协作空间/浏览器工具包注入（宿主在创建中枢后调用一次），并订阅受控浏览器活动以联动父会话画面。
+    pub fn setMcpInjector(self: &Arc<Self>, injector: Arc<dyn McpInjector>) {
+        let weak = Arc::downgrade(self);
+        injector.setBrowserSink(Arc::new(move |grantId, browserSessionId| {
+            if let Some(hub) = weak.upgrade() {
+                hub.onBrowserActivity(grantId, browserSessionId);
+            }
+        }));
+        *self.injector.lock() = Some(injector);
+    }
+
+    /// 受控浏览器工具包上报该授权关联的浏览器会话变化（含子代理调用 `coda-browser`）。
+    fn onBrowserActivity(&self, grantId: &str, browserSessionId: Option<String>) {
+        let updated = {
+            let mut guard = self.sessions.lock();
+            guard
+                .values_mut()
+                .find(|s| s.toolkitGrant.as_deref() == Some(grantId))
+                .and_then(|state| {
+                    if state.browserSessionId == browserSessionId {
+                        return None;
+                    }
+                    state.browserSessionId = browserSessionId.clone();
+                    state.lastTouched = Instant::now();
+                    Some(state.sessionId.clone())
+                })
+        };
+        if let Some(sessionId) = updated {
+            self.broadcast(AcpStreamEvent::SessionUpdated {
+                sessionId,
+                title: None,
+                configOptions: None,
+                commands: None,
+                running: None,
+                usage: None,
+                contextUsage: None,
+                plan: None,
+                focus: None,
+                background: None,
+                router: None,
+                browserSessionId: Some(browserSessionId.unwrap_or_default()),
+            });
+        }
+    }
+
+    fn supportsProcessPerSession(&self) -> bool {
+        self.vendor.id() == AcpVendorId::Agy
+            && self
+                .meta
+                .lock()
+                .probe
+                .as_ref()
+                .is_some_and(|p| p.supportsProcessPerSession)
+    }
+
+    fn attachSessionMeta(&self, params: &mut Value, mcpServers: &[Value]) {
+        if self.meta.lock().supportsSystemPromptAppend
+            && let Some(meta) = self.vendor.sessionMeta(mcpServers)
+        {
+            params["_meta"] = meta;
+        }
+    }
+
+    /// 开启 `--process-per-session` 时回收同工程超额的空闲只读会话 worker，保留内存里的消息历史供秒切回看。
+    fn evictIdleWorkspaceSessions(&self, directory: &str, keepSessionId: &str) {
+        if !self.supportsProcessPerSession() {
+            return;
+        }
+        let key = workspaceKey(directory);
+        let evicted: Vec<(String, Option<Arc<AcpConnection>>, Option<String>)> = {
+            let mut guard = self.sessions.lock();
+            let loadedCount = guard
+                .values()
+                .filter(|s| s.loaded && workspaceKey(&s.directory) == key)
+                .count();
+            if loadedCount <= maxWarmSessionsPerWorkspace {
+                return;
+            }
+            let excess = loadedCount - maxWarmSessionsPerWorkspace;
+            let mut candidates: Vec<(String, Instant)> = guard
+                .values()
+                .filter(|s| {
+                    s.loaded
+                        && !s.running()
+                        && !s.background
+                        && !s.replaying
+                        && s.browserSessionId.is_none()
+                        && s.sessionId != keepSessionId
+                        && workspaceKey(&s.directory) == key
+                })
+                .map(|s| (s.sessionId.clone(), s.lastTouched))
+                .collect();
+            candidates.sort_by_key(|(_, touched)| *touched);
+            let mut out = Vec::new();
+            for (sid, _) in candidates.into_iter().take(excess) {
+                if let Some(state) = guard.get_mut(&sid) {
+                    state.loaded = false;
+                    let conn = state.conn.take();
+                    let grant = state.toolkitGrant.take();
+                    out.push((sid, conn, grant));
+                }
+            }
+            out
+        };
+        for (sid, conn, grant) in evicted {
+            self.revokeGrant(grant);
+            if let Some(conn) = conn
+                && !conn.isClosed()
+            {
+                tokio::spawn(async move {
+                    let _ = conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": sid }),
+                            Some(probeCloseTimeout),
+                        )
+                        .await;
+                });
+            }
+        }
+    }
+
+    /// 为即将建立或载入的会话签发注入条目；设置关闭或宿主不可用时为空。
+    fn injectFor(&self, cwd: &str) -> (Vec<Value>, Option<String>) {
+        let options = {
+            let settings = self.settings.lock();
+            InjectOptions {
+                remoteToolkit: settings.remoteToolkit,
+                workspaceToolkit: settings.workspaceToolkit,
+                browserToolkit: settings.browserToolkit,
+            }
+        };
+        if !options.remoteToolkit && !options.workspaceToolkit && !options.browserToolkit {
+            return (Vec::new(), None);
+        }
+        let injector = self.injector.lock().clone();
+        match injector.and_then(|i| i.issue(cwd, options)) {
+            Some(server) => (server.entries, Some(server.grantId)),
+            None => (Vec::new(), None),
+        }
+    }
+
+    fn revokeGrant(&self, grantId: Option<String>) {
+        let Some(grantId) = grantId else { return };
+        if let Some(injector) = self.injector.lock().clone() {
+            injector.revoke(&grantId);
+        }
+    }
+
+    /// 本会话的注入授权是否已读过远端不可信内容。
+    fn sessionTainted(&self, sessionId: &str) -> bool {
+        let grant = self.sessions.lock().get(sessionId).and_then(|s| s.toolkitGrant.clone());
+        let injector = self.injector.lock().clone();
+        matches!((grant, injector), (Some(grant), Some(injector)) if injector.tainted(&grant))
+    }
+
+    pub fn openStream(&self) -> AcpEventStream {
+        let streamId = Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::channel(streamChannelCapacity);
+        if let Some(hello) = encodeEvent(&AcpStreamEvent::Hello {
+            streamId: streamId.clone(),
+        }) {
+            let _ = tx.try_send(hello);
+        }
+        // 新建事件流订阅时同步推送当前已知状态（含 initialize 返回的 promptCapabilities / capabilities），
+        // 避免页面在轻量探测 `status(false)` 之后、建连完成之前错失能力刷新。
+        let connected = self.conns.lock().hasAlive();
+        if (connected || self.meta.lock().probe.is_some())
+            && let Some(statusLine) = encodeEvent(&AcpStreamEvent::Status {
+                status: self.buildStatus(connected),
+            })
+        {
+            let _ = tx.try_send(statusLine);
+        }
+        self.streams.lock().insert(streamId.clone(), tx);
+        AcpEventStream {
+            streamId,
+            lines: rx,
+        }
+    }
+
+    pub fn closeStream(&self, streamId: &str) {
+        self.streams.lock().remove(streamId);
+    }
+
+    fn broadcast(&self, event: AcpStreamEvent) {
+        let Some(line) = encodeEvent(&event) else {
+            return;
+        };
+        let mut dead = Vec::new();
+        {
+            let guard = self.streams.lock();
+            for (id, tx) in guard.iter() {
+                // 通道已关闭或排满都摘掉这条流。排满时不能悄悄丢掉这一行：丢了「回合结束」会话会一直停在运行中，
+                // 丢了增量回复会缺字。摘掉后页面先读完已排队的行、流随即结束，页面重连并按 `hello` 重新同步会话。
+                if tx.try_send(line.clone()).is_err() {
+                    dead.push(id.clone());
+                }
+            }
+        }
+        if !dead.is_empty() {
+            let mut guard = self.streams.lock();
+            for id in dead {
+                guard.remove(&id);
+            }
+        }
+    }
+
+    fn buildStatus(&self, connected: bool) -> AcpStatusResponse {
+        let settings = self.settings.lock().clone();
+        let meta = self.meta.lock();
+        let (errorCode, error) = match &meta.lastError {
+            Some((code, msg)) => (code.clone(), Some(msg.clone())),
+            None => (None, None),
+        };
+        let vendorId = self.vendor.id();
+        let binaryPath = meta
+            .probe
+            .as_ref()
+            .map(|p| p.binary.to_string_lossy().into_owned());
+        let binaryVersion = meta.probe.as_ref().map(|p| p.version.clone());
+        let isAgy = vendorId == AcpVendorId::Agy;
+        AcpStatusResponse {
+            vendor: vendorId,
+            vendorFeatures: self.features,
+            available: meta.probe.is_some(),
+            agyPath: binaryPath.clone().filter(|_| isAgy),
+            agyVersion: binaryVersion.clone().filter(|_| isAgy),
+            binaryPath,
+            binaryVersion,
+            versionCheck: meta
+                .probe
+                .as_ref()
+                .filter(|p| !p.verified.is_empty())
+                .map(|p| AcpVersionCheck {
+                    current: p.version.clone(),
+                    supported: p.supported,
+                    verified: p.verified.clone(),
+                }),
+            agentName: meta.agentName.clone(),
+            agentVersion: meta.agentVersion.clone(),
+            launchArgs: meta.launchArgs.clone(),
+            connected,
+            // 没有认证流程的供应商（`dsh`）恒为已认证：轻量探测也不必等握手，前端据此决定是否读历史。
+            authState: if self.features.auth {
+                meta.authState
+            } else {
+                AcpAuthState::Authenticated
+            },
+            authMethods: meta.authMethods.clone(),
+            tier: meta.tier.clone(),
+            error,
+            errorCode,
+            sandbox: settings.sandbox,
+            remoteToolkit: settings.remoteToolkit,
+            workspaceToolkit: settings.workspaceToolkit,
+            browserToolkit: settings.browserToolkit,
+            fullAccess: settings.fullAccess,
+            configuredPath: self.vendor.configuredPath(&settings).to_owned(),
+            preset: (vendorId == AcpVendorId::Dsh && !settings.preset.is_empty())
+                .then(|| settings.preset.clone()),
+            promptCapabilities: meta.promptCapabilities.clone(),
+            capabilities: meta.capabilities.clone(),
+        }
+    }
+
+    /// 探测本机官方 `agy` 并按需建立 ACP 握手与认证态检查。
+    /// `probeConnect = false` 仅做轻量二进制探测（不常驻子进程），供前端决定是否显示切换入口。
+    pub async fn status(self: &Arc<Self>, probeConnect: bool) -> AcpStatusResponse {
+        if probeConnect {
+            match self.ensureAnyConnected(None).await {
+                Ok((conn, _ctrlGuard)) => {
+                    self.refreshAuthState(&conn).await;
+                    let connected = !conn.isClosed() || self.conns.lock().hasAlive();
+                    return self.buildStatus(connected);
+                }
+                Err(err) => {
+                    self.meta.lock().lastError =
+                        Some((err.code.map(str::to_owned), err.message));
+                    return self.buildStatus(false);
+                }
+            }
+        }
+        let needProbe = self.vendor.id() == AcpVendorId::Agy || self.meta.lock().probe.is_none();
+        if needProbe {
+            let settings = self.settings.lock().clone();
+            let vendor = self.vendor.clone();
+            let path = vendor.configuredPath(&settings).to_owned();
+            let probed = tokio::task::spawn_blocking(move || vendor.probe(&settings)).await;
+            // 配置已切换时丢弃旧路径的探测结果。
+            let current = self.settings.lock();
+            if self.vendor.configuredPath(&current) != path {
+                drop(current);
+                let connected = self.conns.lock().hasAlive();
+                return self.buildStatus(connected);
+            }
+            match probed {
+                Ok(Ok(info)) => {
+                    let mut meta = self.meta.lock();
+                    meta.probe = Some(info);
+                    if meta
+                        .lastError
+                        .as_ref()
+                        .and_then(|(code, _)| code.as_deref())
+                        .is_some_and(isProbeFailureCode)
+                    {
+                        meta.lastError = None;
+                    }
+                }
+                Ok(Err(err)) => {
+                    let mut meta = self.meta.lock();
+                    meta.probe = None;
+                    meta.lastError = Some((err.code.map(str::to_owned), err.message));
+                }
+                Err(_) => {}
+            }
+        }
+        let connected = self.conns.lock().hasAlive();
+        self.buildStatus(connected)
+    }
+
+    /// 更新非机密配置：供应商认定需要重启的项（`agy` 为 `agyPath` / `sandbox` / `fullAccess`）变更时重启托管进程；
+    /// `remoteToolkit` / `workspaceToolkit` / `browserToolkit` 只影响之后新建或载入的会话（不断开内核进程）：
+    /// 已载入的会话标记为待重新载入，下次打开时按新开关注入并吊销旧授权。`agyPath` / `sandbox` 只对 `agy` 生效，
+    /// `path` / `preset` 只对 `dsh` 生效，另一供应商忽略。
+    pub async fn updateSettings(
+        self: &Arc<Self>,
+        patch: AcpSettingsUpdateRequest,
+    ) -> Result<AcpStatusResponse, AcpError> {
+        let (restart, toolkitChanged) = {
+            let mut cur = self.settings.lock();
+            let before = cur.clone();
+            self.vendor.applyVendorSettings(&mut cur, &patch);
+            if let Some(remoteToolkit) = patch.remoteToolkit {
+                cur.remoteToolkit = remoteToolkit;
+            }
+            if let Some(workspaceToolkit) = patch.workspaceToolkit {
+                cur.workspaceToolkit = workspaceToolkit;
+            }
+            if let Some(browserToolkit) = patch.browserToolkit {
+                cur.browserToolkit = browserToolkit;
+            }
+            if let Some(fullAccess) = patch.fullAccess {
+                cur.fullAccess = fullAccess;
+            }
+            if *cur != before {
+                saveSettings(&self.harnessDir, self.vendor.id().filePrefix(), &cur)?;
+                self.meta.lock().launchArgs = self.vendor.previewArgs(&cur);
+            }
+            let restart = self.vendor.restartsOn(&before, &cur);
+            let toolkitChanged = cur.remoteToolkit != before.remoteToolkit
+                || cur.workspaceToolkit != before.workspaceToolkit
+                || cur.browserToolkit != before.browserToolkit;
+            (restart, toolkitChanged)
+        };
+
+        // 工具包开关变了：已载入的会话下次打开时重新 `session/load`，按新开关注入并吊销旧授权，
+        // 关掉的工具包在重开会话后即失效（openSession 对已载入会话直接复用内存态）。
+        if toolkitChanged && !restart {
+            for state in self.sessions.lock().values_mut() {
+                state.loaded = false;
+            }
+        }
+
+        if restart {
+            self.disconnectAll().await;
+            self.historyProbes.lock().clear();
+            *self.usageCache.lock() = None;
+            self.meta.lock().probe = None;
+            self.meta.lock().lastError = None;
+            self.meta.lock().authState = AcpAuthState::Unknown;
+        }
+        let status = self.status(true).await;
+        self.broadcast(AcpStreamEvent::Status {
+            status: status.clone(),
+        });
+        Ok(status)
+    }
+
+    async fn disconnectAll(&self) {
+        let old = self.conns.lock().takeAll();
+        if !old.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for conn in old {
+                    conn.shutdown();
+                }
+            })
+            .await;
+        }
+        self.cancelAllPending();
+        self.disconnectSessions(None, &format!("{} 连接已断开", self.vendor.id().processLabel()));
+        self.earlyUpdates.lock().clear();
+        self.creatingConns.lock().clear();
+    }
+
+    /// 只清理目标连接的会话。全量断开时传 None。回合结束必须在下一次开始前发布。
+    fn disconnectSessions(&self, conn: Option<&Arc<AcpConnection>>, message: &str) -> bool {
+        let order = self.liveOrder.lock();
+        let mut events = Vec::new();
+        let mut grants = Vec::new();
+        let mut statusChanged = false;
+        {
+            let mut sessions = self.sessions.lock();
+            for (id, state) in sessions.iter_mut() {
+                if conn.is_some_and(|target| !state.boundTo(target)) {
+                    continue;
+                }
+                if state.conn.is_some() || state.running() {
+                    events.extend(state.live.finish(id));
+                }
+                state.conn = None;
+                state.loaded = false;
+                state.replaying = false;
+                if conn.is_none() {
+                    state.focus = None;
+                }
+                if let Some(grant) = state.toolkitGrant.take() {
+                    grants.push(grant);
+                }
+                state.clearBackground();
+                if std::mem::take(&mut state.background) {
+                    statusChanged = true;
+                    events.push(backgroundEvent(id.clone(), false));
+                }
+                if state.interruptTurn() {
+                    statusChanged = true;
+                    events.push(AcpStreamEvent::TurnError {
+                        sessionId: id.clone(),
+                        message: message.to_owned(),
+                        code: Some("ACP_EXITED".to_owned()),
+                    });
+                    events.push(turnEvent(id.clone(), false, None, None));
+                }
+            }
+        }
+        for event in events {
+            self.broadcast(event);
+        }
+        drop(order);
+        for grant in grants {
+            self.revokeGrant(Some(grant));
+        }
+        statusChanged
+    }
+
+    fn cancelAllPending(&self) {
+        let perms: Vec<_> = self
+            .pendingPermissions
+            .lock()
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for p in perms {
+            self.broadcast(AcpStreamEvent::PermissionResolved {
+                sessionId: p.request.sessionId,
+                requestId: p.request.requestId,
+                optionId: None,
+                cancelled: true,
+            });
+        }
+        let elicits: Vec<_> = self
+            .pendingElicitations
+            .lock()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for e in elicits {
+            self.broadcast(AcpStreamEvent::ElicitResolved {
+                sessionId: e.request.sessionId,
+                requestId: e.request.requestId,
+                action: "cancel".to_owned(),
+            });
+        }
+    }
+
+    /// 启动一条新的受管 ACP 内核进程并完成 `initialize` 握手。
+    /// 工程专属连接必须传入 `cwd = Some(工程目录)`，确保内核仅挂载该工程作为 Active Workspace。
+    async fn spawnConnected(
+        self: &Arc<Self>,
+        cwd: Option<&str>,
+    ) -> Result<Arc<AcpConnection>, AcpError> {
+        let settings = self.settings.lock().clone();
+        let probe = {
+            let vendor = self.vendor.clone();
+            let probeSettings = settings.clone();
+            tokio::task::spawn_blocking(move || vendor.probe(&probeSettings))
+                .await
+                .map_err(|_| self.probeInterrupted())??
+        };
+        // 不在支持版本表内：不启动，状态里照常带版本校验结果。
+        if !probe.supported {
+            let message = format!(
+                "本机 {} 版本 {} 不在 Coda 已验证的版本表内（已验证：{}），请安装已验证的版本",
+                self.vendor.id().asStr(),
+                probe.version,
+                probe.verified.join("、"),
+            );
+            self.meta.lock().probe = Some(probe);
+            return Err(AcpError::conflict("DSH_VERSION_UNSUPPORTED", message));
+        }
+
+        let label = self.vendor.id().processLabel();
+        let spec = self.vendor.launch(&probe, &settings, cwd).await?;
+        let mut guard = SpawnGuard::new(self.clone(), spec.clone());
+        // 带模型路由插件的进程先登记状态（插件事件可能在 `initialize` 前就到）；连接建好后补上。
+        if let Some(ticket) = &spec.ticket {
+            self.routers.lock().insert(ticket.clone(), RouterEntry::new());
+        }
+        let (conn, inboundRx) = AcpConnection::spawn(&spec, cwd.map(Path::new), label).map_err(|err| {
+            AcpError::unavailable(
+                "ACP_SPAWN_FAILED",
+                format!("启动官方 {label} 进程失败：{err}"),
+            )
+        })?;
+        guard.setConn(conn.clone());
+
+        if let Some(ticket) = &spec.ticket
+            && let Some(entry) = self.routers.lock().get_mut(ticket)
+        {
+            entry.conn = Some(conn.clone());
+        }
+        self.spawnInboundLoop(conn.clone(), inboundRx, spec.clone());
+
+        // 只声明表单提问（ACP v1 elicitation 的 form 模式）：`agy` 据此把 ask_question 发成
+        // `elicitation/create` 表单，不声明时它把问题写成编号文本并结束回合；不支持提问的供应商不声明。
+        let clientCapabilities = if self.features.elicit {
+            json!({ "elicitation": { "form": {} } })
+        } else {
+            json!({})
+        };
+        // `C-2`：如实申报 Coda Harness 身份，绝不伪装白名单 IDE。
+        let initRes = conn
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientInfo": {
+                        "name": clientName,
+                        "version": self.clientVersion,
+                    },
+                    "clientCapabilities": clientCapabilities,
+                }),
+                Some(initTimeout),
+            )
+            .await
+            .map_err(|err| self.rpcError("ACP_INIT_FAILED", err))?;
+
+        // 进程已就绪，解除守卫并删除临时文件（覆盖层等）。
+        if let Some(doneSpec) = guard.disarm() {
+            removeCleanupFiles(&doneSpec);
+        }
+
+        let parsed = parseInitializeResult(&initRes);
+        {
+            let mut meta = self.meta.lock();
+            meta.probe = Some(probe);
+            meta.agentName = parsed.agentName;
+            meta.agentVersion = parsed.agentVersion;
+            meta.authMethods = parsed.authMethods;
+            meta.promptCapabilities = parsed.promptCapabilities;
+            meta.capabilities = parsed.capabilities;
+            meta.supportsSystemPromptAppend = parsed.supportsSystemPromptAppend;
+            meta.launchArgs = spec.displayArgs;
+            meta.lastError = None;
+        }
+
+        Ok(conn)
+    }
+
+    /// 解析 `session/new`、`session/load`、`session/fork` 应答里的配置项；只有提供会话模式的供应商才合成旧版 `modes`。
+    fn sessionOptions(&self, res: &Value) -> (Vec<AcpConfigOption>, bool) {
+        if self.features.modes {
+            parseSessionOptions(res)
+        } else {
+            (
+                res.get("configOptions").map(parseConfigOptions).unwrap_or_default(),
+                false,
+            )
+        }
+    }
+
+    /// 当前供应商不支持的操作。
+    fn unsupported(&self, what: &str) -> AcpError {
+        AcpError::unsupported(format!("{} 不支持{what}", self.vendor.id().displayName()))
+    }
+
+    /// 连接占位在启动过程中被重置（如设置变更触发整体重启）。
+    fn connectionReset(&self) -> AcpError {
+        AcpError::unavailable(
+            "ACP_DISCONNECTED",
+            format!("{} 连接在启动过程中被重置，请重试", self.vendor.id().processLabel()),
+        )
+    }
+
+    /// 探测任务被中断（阻塞线程 panic 或被取消）。
+    fn probeInterrupted(&self) -> AcpError {
+        let (code, name) = match self.vendor.id() {
+            AcpVendorId::Agy => ("AGY_PROBE_FAILED", "agy"),
+            AcpVendorId::Dsh => ("DSH_PROBE_FAILED", "dsh"),
+            AcpVendorId::Codex => ("CODEX_PROBE_FAILED", "codex"),
+        };
+        AcpError::unavailable(code, format!("探测 {name} 任务被中断"))
+    }
+
+    /// 进程没能起来或已退出：删临时文件，并交还供应商（吊销登记号等）。
+    fn releaseSpec(&self, spec: &LaunchSpec) {
+        removeCleanupFiles(spec);
+        self.vendor.released(spec);
+        if let Some(ticket) = &spec.ticket {
+            self.routers.lock().remove(ticket);
+            self.routerWake.notify_waiters();
+        }
+    }
+
+    /// 获取或启动指定工程目录的专属 `agy acp` 连接（启动 `cwd` 绑定为该工程目录）。
+    /// 使用按工程键的 singleflight 占位，不在持锁期间执行慢速探测/启动/RPC，避免阻塞其他工程。
+    async fn ensureWorkspaceConnected(
+        self: &Arc<Self>,
+        directory: &str,
+    ) -> Result<Arc<AcpConnection>, AcpError> {
+        let key = workspaceKey(directory);
+        let guard = loop {
+            let waiter = {
+                let mut pool = self.conns.lock();
+                match pool.workspaces.get(&key) {
+                    Some(ConnSlot::Ready(existing)) if !existing.isClosed() => {
+                        return Ok(existing.clone());
+                    }
+                    Some(ConnSlot::Connecting(rx)) => Some(rx.clone()),
+                    _ => {
+                        let (tx, rx) = watch::channel(false);
+                        pool.workspaces
+                            .insert(key.clone(), ConnSlot::Connecting(rx.clone()));
+                        break ConnectingGuard::new(self.clone(), Some(key.clone()), tx, rx);
+                    }
+                }
+            };
+            if let Some(mut rx) = waiter {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        };
+
+        let conn = self.spawnConnected(Some(directory)).await?;
+
+        let (committed, retiredCtrl) = {
+            let mut pool = self.conns.lock();
+            if !pool
+                .workspaces
+                .get(&key)
+                .is_some_and(|slot| slot.isSameConnecting(&guard.rx))
+            {
+                (false, None)
+            } else {
+                pool.workspaces
+                    .insert(key.clone(), ConnSlot::Ready(conn.clone()));
+                // 已有工程连接且无在途管理请求借用 `control` 时顺手退休它，避免多挂一个闲置进程。
+                let retired = if pool.controlUsers == 0 {
+                    pool.takeReadyControl()
+                } else {
+                    None
+                };
+                (true, retired)
+            }
+        };
+        guard.finish();
+
+        if !committed {
+            spawnShutdown(conn);
+            return Err(self.connectionReset());
+        }
+
+        // 仅清理本工程下可能残留的失效会话标记与授权，绝不动其他工程的活跃会话。
+        let staleGrants: Vec<String> = {
+            let mut sessions = self.sessions.lock();
+            let mut grants = Vec::new();
+            for state in sessions.values_mut() {
+                if workspaceKey(&state.directory) == key
+                    && state.conn.as_ref().is_none_or(|c| c.isClosed())
+                {
+                    state.loaded = false;
+                    state.conn = None;
+                    if let Some(g) = state.toolkitGrant.take() {
+                        grants.push(g);
+                    }
+                }
+            }
+            grants
+        };
+        for grant in staleGrants {
+            self.revokeGrant(Some(grant));
+        }
+
+        if let Some(ctrl) = retiredCtrl {
+            spawnShutdown(ctrl);
+        }
+
+        // 广播建连与 initialize 握手后的最新能力（promptCapabilities / capabilities / connected），
+        // 让前端 `+` 菜单与状态条实时显示完整能力。
+        self.broadcast(AcpStreamEvent::Status {
+            status: self.buildStatus(true),
+        });
+
+        Ok(conn)
+    }
+
+    /// 获取用于无会话全局操作（`status` / `authenticate` / `listSessions`）的连接：
+    /// 优先复用对应工程或任意已有活跃工程连接，仅在没有任何活跃工程连接时使用 `control` 连接。
+    async fn ensureAnyConnected(
+        self: &Arc<Self>,
+        preferredDir: Option<&str>,
+    ) -> Result<(Arc<AcpConnection>, Option<ControlGuard>), AcpError> {
+        let guard = loop {
+            let waiter = {
+                let mut pool = self.conns.lock();
+                if let Some(dir) = preferredDir {
+                    let key = workspaceKey(dir);
+                    if let Some(existing) = pool.workspaces.get(&key).and_then(ConnSlot::aliveConn) {
+                        return Ok((existing.clone(), None));
+                    }
+                }
+                if let Some(existing) = pool.anyAliveWorkspace() {
+                    return Ok((existing, None));
+                }
+                match &pool.control {
+                    Some(ConnSlot::Ready(ctrl)) if !ctrl.isClosed() => {
+                        let ctrl = ctrl.clone();
+                        pool.controlUsers += 1;
+                        return Ok((ctrl, Some(ControlGuard::new(self.clone()))));
+                    }
+                    Some(ConnSlot::Connecting(rx)) => Some(rx.clone()),
+                    _ => {
+                        let (tx, rx) = watch::channel(false);
+                        pool.control = Some(ConnSlot::Connecting(rx.clone()));
+                        break ConnectingGuard::new(self.clone(), None, tx, rx);
+                    }
+                }
+            };
+            if let Some(mut rx) = waiter {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        };
+
+        let conn = self.spawnConnected(None).await?;
+
+        let result = {
+            let mut pool = self.conns.lock();
+            if !pool
+                .control
+                .as_ref()
+                .is_some_and(|slot| slot.isSameConnecting(&guard.rx))
+            {
+                None
+            } else if let Some(existing) = pool.anyAliveWorkspace() {
+                // 启动控制连接期间已有工程连接就绪：直接复用工程连接，避免多留闲置控制进程。
+                pool.control = None;
+                Some((existing, None, true))
+            } else {
+                pool.control = Some(ConnSlot::Ready(conn.clone()));
+                pool.controlUsers += 1;
+                Some((conn.clone(), Some(ControlGuard::new(self.clone())), false))
+            }
+        };
+        guard.finish();
+
+        match result {
+            Some((chosen, ctrlGuard, dropSpawned)) => {
+                if dropSpawned {
+                    spawnShutdown(conn);
+                }
+                self.broadcast(AcpStreamEvent::Status {
+                    status: self.buildStatus(true),
+                });
+                Ok((chosen, ctrlGuard))
+            }
+            None => {
+                spawnShutdown(conn);
+                Err(self.connectionReset())
+            }
+        }
+    }
+
+    /// 获取用于只读历史探测（`session/load` + `session/close`，`mcpServers: []`）的连接：
+    /// 优先复用该工程自身已有的专属连接；否则使用独立 `control` 连接（并在探测结束时由 `ControlGuard` 自动退休），
+    /// 绝不借用其他工程的专属连接，避免污染其他工程的 Active Workspaces。
+    async fn ensureProbeConn(
+        self: &Arc<Self>,
+        directory: &str,
+    ) -> Result<(Arc<AcpConnection>, Option<ControlGuard>), AcpError> {
+        let key = workspaceKey(directory);
+        let skipWorkspaceForProbe = self.supportsProcessPerSession();
+        let guard = loop {
+            let waiter = {
+                let mut pool = self.conns.lock();
+                if !skipWorkspaceForProbe
+                    && let Some(existing) = pool.workspaces.get(&key).and_then(ConnSlot::aliveConn)
+                {
+                    return Ok((existing.clone(), None));
+                }
+                match &pool.control {
+                    Some(ConnSlot::Ready(ctrl)) if !ctrl.isClosed() => {
+                        let ctrl = ctrl.clone();
+                        pool.controlUsers += 1;
+                        return Ok((ctrl, Some(ControlGuard::new(self.clone()))));
+                    }
+                    Some(ConnSlot::Connecting(rx)) => Some(rx.clone()),
+                    _ => {
+                        let (tx, rx) = watch::channel(false);
+                        pool.control = Some(ConnSlot::Connecting(rx.clone()));
+                        break ConnectingGuard::new(self.clone(), None, tx, rx);
+                    }
+                }
+            };
+            if let Some(mut rx) = waiter {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        };
+
+        let conn = self.spawnConnected(None).await?;
+
+        let result = {
+            let mut pool = self.conns.lock();
+            if !pool
+                .control
+                .as_ref()
+                .is_some_and(|slot| slot.isSameConnecting(&guard.rx))
+            {
+                None
+            } else if !skipWorkspaceForProbe
+                && let Some(existing) = pool
+                    .workspaces
+                    .get(&key)
+                    .and_then(ConnSlot::aliveConn)
+                    .cloned()
+            {
+                pool.control = None;
+                Some((existing, None, true))
+            } else {
+                pool.control = Some(ConnSlot::Ready(conn.clone()));
+                pool.controlUsers += 1;
+                Some((conn.clone(), Some(ControlGuard::new(self.clone())), false))
+            }
+        };
+        guard.finish();
+
+        match result {
+            Some((chosen, ctrlGuard, dropSpawned)) => {
+                if dropSpawned {
+                    spawnShutdown(conn);
+                }
+                self.broadcast(AcpStreamEvent::Status {
+                    status: self.buildStatus(true),
+                });
+                Ok((chosen, ctrlGuard))
+            }
+            None => {
+                spawnShutdown(conn);
+                Err(self.connectionReset())
+            }
+        }
+    }
+
+    async fn waitProbeFinished(&self, sessionId: &str) {
+        loop {
+            let waiter = self
+                .probingSessions
+                .lock()
+                .get(sessionId)
+                .map(|entry| entry.rx.clone());
+            let Some(mut rx) = waiter else {
+                return;
+            };
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    }
+
+    fn cachedHistory(&self, sessionId: &str, updatedAt: &str) -> Option<bool> {
+        self.historyProbes
+            .lock()
+            .get(sessionId)
+            .filter(|(ts, _)| ts == updatedAt)
+            .map(|(_, readable)| *readable)
+    }
+
+    fn recordHistoryProbe(&self, sessionId: &str, updatedAt: &str, readable: bool) {
+        let mut cache = self.historyProbes.lock();
+        if cache.len() >= maxHistoryProbes && !cache.contains_key(sessionId) {
+            cache.clear();
+        }
+        cache.insert(sessionId.to_owned(), (updatedAt.to_owned(), readable));
+    }
+
+    /// 检查一个 ACP 会话是否能通过 `session/load` 读出实际历史消息；仅对不在内存且缓存未命中的会话做一次轻量只读探测。
+    /// 调用方可在批量列表期间复用同一条 `probeConn` 槽位，避免在已有其他工程连接时为每条会话反复启停 `control` 进程。
+    async fn probeSessionHistory(
+        self: &Arc<Self>,
+        dirStr: &str,
+        sessionId: &str,
+        updatedAt: &str,
+        probeConn: &mut Option<(Arc<AcpConnection>, Option<ControlGuard>)>,
+    ) -> bool {
+        loop {
+            if let Some(readable) = self.sessions.lock().get(sessionId)
+                .and_then(SessionState::historyReadable)
+            {
+                return readable;
+            }
+            if let Some(readable) = self.cachedHistory(sessionId, updatedAt) {
+                return readable;
+            }
+            // 快速本地判定（`agy` 非凭据公开 `transcript.jsonl`）：已有可读轮次时直接命中，
+            // 避免左栏列会话时反复发 `session/load` + `session/close`（尤其在 `--process-per-session` 下避免起停 worker）。
+            if self.vendor.id() == AcpVendorId::Agy
+                && agyLog::hasReadableTranscript(sessionId).await
+            {
+                self.recordHistoryProbe(sessionId, updatedAt, true);
+                return true;
+            }
+            let probeGuard = {
+                let mut probing = self.probingSessions.lock();
+                if let Some(existing) = probing.get(sessionId) {
+                    Err(existing.rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    probing.insert(
+                        sessionId.to_owned(),
+                        ProbeEntry {
+                            sawHistory: false,
+                            rx,
+                        },
+                    );
+                    Ok(ProbeGuard {
+                        hub: self.clone(),
+                        sessionId: sessionId.to_owned(),
+                        tx,
+                    })
+                }
+            };
+            let probeGuard = match probeGuard {
+                Ok(guard) => guard,
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                }
+            };
+            // 取得探测资格后再次确认 openSession 是否已载入会话。
+            if let Some(readable) = self.sessions.lock().get(sessionId)
+                .and_then(SessionState::historyReadable)
+            {
+                drop(probeGuard);
+                return readable;
+            }
+            let conn = match probeConn.as_ref().filter(|(c, _)| !c.isClosed()) {
+                Some((existing, _)) => existing.clone(),
+                None => {
+                    let Ok(fresh) = self.ensureProbeConn(dirStr).await else {
+                        drop(probeGuard);
+                        return false;
+                    };
+                    let cloned = fresh.0.clone();
+                    *probeConn = Some(fresh);
+                    cloned
+                }
+            };
+            let res = conn
+                .request(
+                    "session/load",
+                    json!({
+                        "sessionId": sessionId,
+                        "cwd": dirStr,
+                        "mcpServers": [],
+                    }),
+                    Some(probeLoadTimeout),
+                )
+                .await;
+            let readable = match res {
+                Ok(_) => {
+                    let saw = self
+                        .probingSessions
+                        .lock()
+                        .get(sessionId)
+                        .is_some_and(|entry| entry.sawHistory);
+                    let _ = conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": sessionId }),
+                            Some(probeCloseTimeout),
+                        )
+                        .await;
+                    self.recordHistoryProbe(sessionId, updatedAt, saw);
+                    saw
+                }
+                // 回放超过时限（长会话、慢盘）：探测守卫还在，先关掉这次只读加载，迟到的回放通知仍只被探测吞掉，不会建出幽灵会话。
+                // 读到过内容就记为可读；什么都没读到也先列出、不缓存，下次列表再探测（隐藏有历史的会话比多列一条空会话更糟）。
+                Err(err) if err.code == -32098 && !conn.isClosed() => {
+                    let saw = self
+                        .probingSessions
+                        .lock()
+                        .get(sessionId)
+                        .is_some_and(|entry| entry.sawHistory);
+                    let _ = conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": sessionId }),
+                            Some(probeCloseTimeout),
+                        )
+                        .await;
+                    if saw {
+                        self.recordHistoryProbe(sessionId, updatedAt, true);
+                    }
+                    true
+                }
+                Err(err) => {
+                    if !conn.isClosed() && !self.authError(&err) {
+                        self.recordHistoryProbe(sessionId, updatedAt, false);
+                    }
+                    false
+                }
+            };
+            drop(probeGuard);
+            return readable;
+        }
+    }
+
+    /// 按会话查找其已绑定且仍存活的连接（不触发新建进程，用于 `cancel` / `close`）。
+    fn findLiveSessionConn(
+        &self,
+        boundConn: Option<Arc<AcpConnection>>,
+        directory: Option<&str>,
+    ) -> Option<Arc<AcpConnection>> {
+        if let Some(conn) = boundConn
+            && !conn.isClosed()
+        {
+            return Some(conn);
+        }
+        let dir = directory?;
+        let key = workspaceKey(dir);
+        let pool = self.conns.lock();
+        pool.workspaces
+            .get(&key)
+            .and_then(ConnSlot::aliveConn)
+            .cloned()
+    }
+
+    async fn refreshAuthState(&self, conn: &Arc<AcpConnection>) {
+        // 没有认证流程的供应商（`dsh`）直接视为已认证。
+        if !self.features.auth {
+            let mut meta = self.meta.lock();
+            meta.authState = AcpAuthState::Authenticated;
+            meta.lastError = None;
+            return;
+        }
+        match conn
+            .request("session/list", json!({}), Some(rpcTimeout))
+            .await
+        {
+            Ok(_) => {
+                let mut meta = self.meta.lock();
+                meta.authState = AcpAuthState::Authenticated;
+                meta.lastError = None;
+            }
+            Err(err) if self.authError(&err) => {
+                let mut meta = self.meta.lock();
+                meta.authState = AcpAuthState::AuthRequired;
+                meta.lastError = Some((
+                    Some("ACP_AUTH_REQUIRED".to_owned()),
+                    "请先登录官方 Antigravity 账号".to_owned(),
+                ));
+            }
+            Err(err) => {
+                self.meta.lock().lastError = Some((Some("ACP_RPC_ERROR".to_owned()), err.message));
+            }
+        }
+    }
+
+    /// 触发官方 ACP `authenticate` 流程（凭据零接触，由 `agy` 本身完成浏览器或终端验证，`C-3`）。
+    pub async fn authenticate(
+        self: &Arc<Self>,
+        request: AcpAuthRequest,
+    ) -> Result<AcpAuthResponse, AcpError> {
+        if !self.features.auth {
+            return Err(self.unsupported("认证"));
+        }
+        let methodId = request.methodId.trim();
+        if methodId.is_empty() || methodId.len() > 64 {
+            return Err(AcpError::bad("ACP_AUTH_METHOD_INVALID", "无效的认证方式"));
+        }
+        let (conn, _ctrlGuard) = self.ensureAnyConnected(None).await?;
+        let allowedMethods = self.meta.lock().authMethods.clone();
+        if !allowedMethods.is_empty() && !allowedMethods.iter().any(|m| m.id == methodId) {
+            return Err(AcpError::bad(
+                "ACP_AUTH_METHOD_UNSUPPORTED",
+                format!("当前 agy acp 不支持认证方式：{methodId}"),
+            ));
+        }
+
+        conn.request(
+            "authenticate",
+            json!({ "methodId": methodId }),
+            Some(authTimeout),
+        )
+        .await
+        .map_err(|err| self.rpcError("ACP_AUTH_FAILED", err))?;
+
+        self.refreshAuthState(&conn).await;
+        *self.usageCache.lock() = None;
+        let connected = !conn.isClosed() || self.conns.lock().hasAlive();
+        let status = self.buildStatus(connected);
+        self.broadcast(AcpStreamEvent::Status {
+            status: status.clone(),
+        });
+        Ok(AcpAuthResponse {
+            ok: status.authState == AcpAuthState::Authenticated,
+            status,
+            authUrl: None,
+            userCode: None,
+            verificationUrl: None,
+        })
+    }
+
+    /// 触发官方 ACP `auth/logout` 流程（凭据零接触，由 `agy` 本身完成登出，`C-3`）。
+    pub async fn logout(self: &Arc<Self>) -> Result<AcpStatusResponse, AcpError> {
+        if !self.features.auth {
+            return Err(self.unsupported("退出登录"));
+        }
+        let (conn, _ctrlGuard) = self.ensureAnyConnected(None).await?;
+        conn.request("auth/logout", json!({}), Some(rpcTimeout))
+            .await
+            .map_err(|err| self.rpcError("ACP_LOGOUT_FAILED", err))?;
+
+        *self.usageCache.lock() = None;
+        self.meta.lock().authState = AcpAuthState::AuthRequired;
+        self.meta.lock().tier = None;
+        let connected = !conn.isClosed() || self.conns.lock().hasAlive();
+        let status = self.buildStatus(connected);
+        self.broadcast(AcpStreamEvent::Status {
+            status: status.clone(),
+        });
+        Ok(status)
+    }
+
+    /// 读取本机官方 `agy` 账号的配额余量（调用公开 `agy usage --json`，不接触凭据；30 秒内默认复用内存缓存）。
+    pub async fn usage(&self, force: bool) -> Result<AccountQuota, AcpError> {
+        if !self.features.usage {
+            return Err(self.unsupported("账号额度"));
+        }
+        if !force
+            && let Some(mut snap) = self.usageCache.lock().clone()
+            && !snap.groups.is_empty()
+            && crate::quota::nowMs().saturating_sub(snap.fetchedAt) < usageCacheTtlMs
+        {
+            snap.cached = true;
+            return Ok(snap);
+        }
+        let _guard = self.usageLock.lock().await;
+        if !force
+            && let Some(mut snap) = self.usageCache.lock().clone()
+            && !snap.groups.is_empty()
+            && crate::quota::nowMs().saturating_sub(snap.fetchedAt) < usageCacheTtlMs
+        {
+            snap.cached = true;
+            return Ok(snap);
+        }
+        let settings = self.settings.lock().clone();
+        let knownBinary = self.meta.lock().probe.as_ref().map(|p| p.binary.clone());
+        let tier = self.meta.lock().tier.as_ref().map(|t| t.name.clone());
+        let vendor = self.vendor.clone();
+        let result = tokio::task::spawn_blocking(move || vendor.fetchUsage(&settings, knownBinary, tier))
+            .await
+            .map_err(|_| AcpError::unavailable("ACP_USAGE_FAILED", "读取 Antigravity 额度任务被中断"))?;
+        match result {
+            Ok(quota) => {
+                if !quota.groups.is_empty() {
+                    *self.usageCache.lock() = Some(quota.clone());
+                }
+                Ok(quota)
+            }
+            Err(err) => {
+                if err.code == Some("ACP_AUTH_REQUIRED") {
+                    *self.usageCache.lock() = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn listSessions(
+        self: &Arc<Self>,
+        request: AcpListSessionsRequest,
+    ) -> Result<AcpListSessionsResponse, AcpError> {
+        let dir = validateCodingDirectory(&request.directory).map_err(mapDirError)?;
+        let dirStr = dir.to_string_lossy().into_owned();
+        if self.features.historyLog {
+            return self.listSessionsFromLog(request.limit, dirStr).await;
+        }
+        let (conn, _ctrlGuard) = self.ensureAnyConnected(Some(&dirStr)).await?;
+        let res = conn
+            .request("session/list", json!({}), Some(rpcTimeout))
+            .await
+            .map_err(|err| {
+                if self.authError(&err) {
+                    self.meta.lock().authState = AcpAuthState::AuthRequired;
+                    AcpError::authRequired("请先登录官方 Antigravity 账号")
+                } else {
+                    self.rpcError("ACP_LIST_FAILED", err)
+                }
+            })?;
+
+        self.meta.lock().authState = AcpAuthState::Authenticated;
+        let candidates = self.historyCandidates(&res, &dirStr);
+        Ok(self.selectHistory(&dirStr, candidates, request.limit).await)
+    }
+
+    fn historyCandidates(&self, response: &Value, directory: &str) -> Vec<AcpSessionSummary> {
+        let mut candidates = parseSessionList(response);
+        {
+            let hidden = self.hiddenSessions.lock();
+            candidates.retain(|item| !hidden.contains(&item.sessionId));
+        }
+        let mut belongs = directoryMatcher(directory);
+        candidates.retain(|item| {
+            // 已登记的工程优先于 CLI 上报的 cwd。文件系统查询放在锁外。
+            let saved = self.sessionDirs.lock().get(&item.sessionId).cloned();
+            let cwd = saved.as_deref().unwrap_or(&item.cwd);
+            !cwd.is_empty() && belongs(cwd)
+        });
+        candidates.sort_by(|a, b| b.updatedAt.cmp(&a.updatedAt));
+        candidates
+    }
+
+    async fn selectHistory(
+        self: &Arc<Self>,
+        directory: &str,
+        candidates: Vec<AcpSessionSummary>,
+        limit: Option<usize>,
+    ) -> AcpListSessionsResponse {
+        const maxExtraProbes: usize = 8;
+        let cap = limit.map(|n| n.clamp(1, 200));
+        let mut probeConn = None;
+        let mut sessions = Vec::new();
+        let mut hasMore = false;
+        let mut extraProbes = 0;
+
+        for mut item in candidates {
+            let full = cap.is_some_and(|n| sessions.len() >= n);
+            let known = self.listedHistory(&mut item, full);
+            let readable = if let Some(known) = known {
+                known
+            } else {
+                if full {
+                    if extraProbes == maxExtraProbes {
+                        // 更早的候选留到展开时再探测，不把尚未读取判作空对话。
+                        hasMore = true;
+                        break;
+                    }
+                    extraProbes += 1;
+                }
+                self.probeSessionHistory(directory, &item.sessionId, &item.updatedAt, &mut probeConn)
+                    .await
+            };
+            if !readable {
+                continue;
+            }
+            if full {
+                hasMore = true;
+                break;
+            }
+            sessions.push(item);
+        }
+        AcpListSessionsResponse { sessions, hasMore }
+    }
+
+    /// 先取实际运行态。页已满且没有内存条目时，命中的旧摘要不占额外探测名额。
+    fn listedHistory(&self, item: &mut AcpSessionSummary, full: bool) -> Option<bool> {
+        if let Some(state) = self.sessions.lock().get(&item.sessionId) {
+            item.running = state.running();
+            item.background = state.background;
+            return state.historyReadable();
+        }
+        if full {
+            return self.cachedHistory(&item.sessionId, &item.updatedAt);
+        }
+        None
+    }
+
+    /// 读日志的供应商（`dsh`）列会话：它没有 `session/load` 回放，也分不出空会话，列表信息全部读会话日志。
+    /// 经管理连接 `session/list`（按目录过滤、翻页）取候选，再按日志挑出有对话内容的；`dsh` 的 `session/list`
+    /// 不含进程里的活动会话，这里把本中枢会话表里该目录的活动会话合并进来。
+    async fn listSessionsFromLog(
+        self: &Arc<Self>,
+        limit: Option<usize>,
+        dirStr: String,
+    ) -> Result<AcpListSessionsResponse, AcpError> {
+        let (conn, ctrlGuard) = self.ensureAnyConnected(Some(&dirStr)).await?;
+        let mut listed: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..maxListPages {
+            let params = match &cursor {
+                Some(next) => json!({ "cwd": dirStr, "cursor": next }),
+                None => json!({ "cwd": dirStr }),
+            };
+            let res = conn
+                .request("session/list", params, Some(rpcTimeout))
+                .await
+                .map_err(|err| self.rpcError("ACP_LIST_FAILED", err))?;
+            listed.extend(parseSessionList(&res).into_iter().map(|item| item.sessionId));
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        drop(ctrlGuard);
+
+        let hidden = self.hiddenSessions.lock().clone();
+        listed.retain(|id| !hidden.contains(id));
+        // 仅锁内快照会话摘要，不复制消息，不在持锁时读取日志或规范化路径。
+        let mut active: Vec<_> = self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| !hidden.contains(&s.sessionId) && s.historyReadable() == Some(true))
+            .map(SessionState::summary)
+            .collect();
+        {
+            let mut belongs = directoryMatcher(&dirStr);
+            active.retain_mut(|item| {
+                if !belongs(&item.cwd) {
+                    return false;
+                }
+                if item.cwd != dirStr {
+                    item.cwd.clone_from(&dirStr);
+                }
+                true
+            });
+        }
+        dshLog::listSessions(dirStr, listed, active, limit, cursor.is_some()).await
+    }
+
+    pub async fn createSession(
+        self: &Arc<Self>,
+        request: AcpCreateSessionRequest,
+    ) -> Result<AcpSessionDetail, AcpError> {
+        let dir = validateCodingDirectory(&request.directory).map_err(mapDirError)?;
+        let dirStr = dir.to_string_lossy().into_owned();
+        let conn = self.ensureWorkspaceConnected(&dirStr).await?;
+        let createGuard = PendingCreationGuard::new(self.clone(), &conn);
+
+        // 只注入 Harness 远程工具包（`A-D11`），不注入其他 Coda 内部工具。
+        let (mcpServers, grant) = self.injectFor(&dirStr);
+        let mut createParams = json!({
+            "cwd": dirStr,
+            "mcpServers": mcpServers,
+        });
+        self.attachSessionMeta(&mut createParams, &mcpServers);
+        let res = conn
+            .request("session/new", createParams, Some(rpcTimeout))
+            .await
+            .inspect_err(|_| self.revokeGrant(grant.clone()))
+            .map_err(|err| {
+                if self.authError(&err) {
+                    self.meta.lock().authState = AcpAuthState::AuthRequired;
+                    AcpError::authRequired("请先登录官方 Antigravity 账号")
+                } else {
+                    self.rpcError("ACP_CREATE_FAILED", err)
+                }
+            })?;
+
+        let metaChanged = {
+            let mut meta = self.meta.lock();
+            let changed = meta.authState != AcpAuthState::Authenticated;
+            meta.authState = AcpAuthState::Authenticated;
+            changed
+        };
+        let Some(sessionId) = res.get("sessionId").and_then(Value::as_str).map(str::to_owned) else {
+            self.revokeGrant(grant);
+            return Err(AcpError::badGateway(
+                "ACP_BAD_RESPONSE",
+                format!("{} 未返回 sessionId", self.vendor.id().asStr()),
+            ));
+        };
+        let (configOptions, legacyModes) = self.sessionOptions(&res);
+        let tier = parseTierInfo(&res);
+        let tierChanged = if tier.is_some() {
+            let mut meta = self.meta.lock();
+            let changed = meta.tier.as_ref().map(|t| (&t.id, &t.name))
+                != tier.as_ref().map(|t| (&t.id, &t.name));
+            meta.tier = tier.clone();
+            changed
+        } else {
+            false
+        };
+        if metaChanged || tierChanged {
+            self.broadcast(AcpStreamEvent::Status {
+                status: self.buildStatus(true),
+            });
+        }
+
+        let mut state = SessionState::new(sessionId.clone(), dirStr.clone());
+        state.loaded = true;
+        state.conn = Some(conn.clone());
+        state.configOptions = configOptions;
+        state.legacyModes = legacyModes;
+        state.tier = tier;
+        state.toolkitGrant = grant;
+        let replaced = {
+            let mut guard = self.sessions.lock();
+            if let Some(early) = self.earlyUpdates.lock().remove(&sessionId) {
+                early.apply(&mut state);
+            }
+            let replaced = guard
+                .get_mut(&sessionId)
+                .and_then(|existing| existing.toolkitGrant.take());
+            guard.insert(sessionId.clone(), state);
+            replaced
+        };
+        drop(createGuard);
+        self.revokeGrant(replaced);
+
+        self.applyRememberedMode(&conn, &sessionId).await;
+        self.alignPreset(&conn, &sessionId).await;
+        self.evictIdleWorkspaceSessions(&dirStr, &sessionId);
+        self.buildSessionDetail(&sessionId)
+    }
+
+    pub async fn openSession(
+        self: &Arc<Self>,
+        request: AcpOpenSessionRequest,
+    ) -> Result<AcpSessionDetail, AcpError> {
+        let dir = validateCodingDirectory(&request.directory).map_err(mapDirError)?;
+        let dirStr = dir.to_string_lossy().into_owned();
+        let sessionId = request.sessionId.trim().to_owned();
+        if sessionId.is_empty() {
+            return Err(AcpError::bad("ACP_SESSION_INVALID", "sessionId 不能为空"));
+        }
+
+        let loadLock = self.sessionLoadLocks.get(&sessionId);
+        let _loadGuard = loadLock.lock().await;
+        // 在启动工程进程之前核对已知归属，目录规范化不占用会话锁。
+        let knownDir = self.sessions.lock().get(&sessionId).map(|s| s.directory.clone());
+        let knownDir = knownDir.or_else(|| self.sessionDirs.lock().get(&sessionId).cloned());
+        let sameDirectory = knownDir.as_ref().is_some_and(|dir| pathsEqual(dir, &dirStr));
+        if self.vendor.id() == AcpVendorId::Agy && knownDir.is_some() && !sameDirectory {
+            return Err(AcpError::bad("ACP_SESSION_INVALID", "该会话不属于当前工程"));
+        }
+        let conn = self.ensureWorkspaceConnected(&dirStr).await?;
+
+        // 复用已载入的会话，不重复注入工具包。只取补时间所需的状态，不预先克隆整段历史。
+        let cached = {
+            let mut sessions = self.sessions.lock();
+            sessions.get_mut(&sessionId).and_then(|entry| {
+                entry.lastTouched = Instant::now();
+                let ready = entry.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn))
+                    && (entry.running() || (entry.loaded && !entry.replaying && sameDirectory));
+                ready.then(|| {
+                    self.vendor.id() == AcpVendorId::Agy
+                        && !entry.running()
+                        && entry.messages.iter().any(|m| m.createdAt == 0)
+                })
+            })
+        };
+        if let Some(needTimes) = cached {
+            if needTimes {
+                self.fillReplayTimes(&sessionId, None).await;
+            }
+            return self.buildSessionDetail(&sessionId);
+        }
+
+        let useResume = request
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("resume"));
+        self.unhideSession(&sessionId);
+        self.loadSessionOnConn(&conn, &sessionId, &dirStr, useResume, true).await?;
+        self.buildSessionDetail(&sessionId)
+    }
+
+    // 只在读取日志之后短暂锁定会话。优先用转录时间，再用重放前的内存快照补缺。
+    async fn fillReplayTimes(&self, sessionId: &str, fallback: Option<agyLog::TurnTimes>) {
+        let times = agyLog::TurnTimes::load(sessionId).await;
+        if let Some(entry) = self.sessions.lock().get_mut(sessionId) {
+            times.fill(&mut entry.messages);
+            if let Some(previous) = fallback
+                && entry.messages.iter().any(|m| m.createdAt == 0)
+            {
+                previous.fill(&mut entry.messages);
+            }
+        }
+    }
+
+    /// 载入或续接会话。读日志的供应商（`dsh`）没有回放：一律 `session/resume`，历史消息读日志投影得到
+    /// （`refreshHistory` 为真时无条件重新投影，否则只在内存里还没有消息时投影）。
+    async fn loadSessionOnConn(
+        self: &Arc<Self>,
+        conn: &Arc<AcpConnection>,
+        sessionId: &str,
+        dirStr: &str,
+        useResume: bool,
+        refreshHistory: bool,
+    ) -> Result<(), AcpError> {
+        // 若后台列表正好在探测同一会话，先等其 `session/close` 收尾，避免通知路由交错。
+        self.waitProbeFinished(sessionId).await;
+        // 新进程先就绪、旧进程 Closed 还没到时，先让旧回合结算一次。调用方持有此会话加载锁。
+        let (alreadyBound, stale, oldGrant) = {
+            let _order = self.liveOrder.lock();
+            let mut sessions = self.sessions.lock();
+            match sessions.get_mut(sessionId) {
+                Some(state) if state.boundTo(conn) => (true, false, None),
+                Some(state) => {
+                    // 先摘掉旧连接，防止读取日志期间仍有它排队的通知写回。
+                    state.conn = None;
+                    state.loaded = false;
+                    (false, state.interruptTurn(), state.toolkitGrant.take())
+                }
+                None => (false, false, None),
+            }
+        };
+        self.revokeGrant(oldGrant);
+        if stale {
+            self.cancelPendingForSession(sessionId);
+            self.finishLive(&[sessionId.to_owned()]);
+            self.broadcast(AcpStreamEvent::TurnError {
+                sessionId: sessionId.to_owned(),
+                message: format!("{} 连接已断开", self.vendor.id().processLabel()),
+                code: Some("ACP_EXITED".to_owned()),
+            });
+            self.broadcast(turnEvent(sessionId.to_owned(), false, None, None));
+        }
+        let fromLog = self.features.historyLog;
+        let method = if useResume || fromLog {
+            "session/resume"
+        } else {
+            "session/load"
+        };
+
+        // `dsh` 对进程里已经活动的会话再 `session/resume` 会报 `session is already active`：本中枢认为它还绑在
+        // 这条存活连接上（工具包开关变化后需要换注入的情形），先关掉再续接。
+        if fromLog && alreadyBound && !conn.isClosed() {
+            let _ = conn
+                .request(
+                    "session/close",
+                    json!({ "sessionId": sessionId }),
+                    Some(Duration::from_secs(10)),
+                )
+                .await;
+        }
+
+        // 读日志投影历史（先于续接：此时日志已落盘，续接又会往里追加）。
+        let projected = if fromLog {
+            let wanted = refreshHistory
+                || self
+                    .sessions
+                    .lock()
+                    .get(sessionId)
+                    .is_none_or(|s| s.messages.is_empty());
+            if wanted {
+                dshLog::replay(sessionId).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 准备接收 `session/load` 回放的历史通知（回放期间不向外广播增量）。
+        // 重放前先记下内存里已有的非零消息时间，供 transcript 缺失或无法定位时回退补齐。
+        let previousTurns = {
+            let _order = self.liveOrder.lock();
+            let mut guard = self.sessions.lock();
+            if conn.isClosed() {
+                return Err(self.connectionReset());
+            }
+            let entry = guard
+                .entry(sessionId.to_owned())
+                .or_insert_with(|| SessionState::new(sessionId.to_owned(), dirStr.to_owned()));
+            let preserved = (self.vendor.id() == AcpVendorId::Agy)
+                .then(|| agyLog::TurnTimes::fromMessages(&entry.messages));
+            // 回放通知会先于载入回执到达，接收连接必须和回放状态一起设置。
+            entry.conn = Some(conn.clone());
+            entry.directory = dirStr.to_owned();
+            entry.loaded = false;
+            // 走到这里说明会话不在当前 agy 进程里，之前的后台命令随旧进程结束了。
+            entry.clearBackground();
+            entry.background = false;
+            entry.live.reset();
+            entry.replaying = !useResume && !fromLog;
+            if entry.replaying {
+                entry.messages.clear();
+                entry.plan.clear();
+                entry.focus = None;
+                entry.contextUsage = None;
+                entry.stopReason = None;
+            }
+            preserved
+        };
+
+        let (mcpServers, grant) = self.injectFor(dirStr);
+        let mut loadParams = json!({
+            "sessionId": sessionId,
+            "cwd": dirStr,
+            "mcpServers": mcpServers,
+        });
+        self.attachSessionMeta(&mut loadParams, &mcpServers);
+        let res = conn
+            .request(method, loadParams, Some(rpcTimeout))
+            .await;
+
+        let res = match res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(entry) = self.sessions.lock().get_mut(sessionId)
+                    && entry.boundTo(conn)
+                {
+                    entry.replaying = false;
+                    entry.loaded = false;
+                    if !alreadyBound {
+                        entry.conn = None;
+                    }
+                }
+                self.revokeGrant(grant);
+                if self.authError(&err) {
+                    self.meta.lock().authState = AcpAuthState::AuthRequired;
+                    return Err(AcpError::authRequired("请先登录官方 Antigravity 账号"));
+                }
+                return Err(self.rpcError("ACP_OPEN_FAILED", err));
+            }
+        };
+
+        let (configOptions, legacyModes) = self.sessionOptions(&res);
+        let tier = parseTierInfo(&res);
+        let (replaced, needAgyTimes) = {
+            let mut guard = self.sessions.lock();
+            // 载入期间若已断连，迟到的成功回执也不能把会话重新标记为已就绪。
+            let Some(entry) = guard.get_mut(sessionId).filter(|entry| entry.boundTo(conn)) else {
+                drop(guard);
+                self.revokeGrant(grant);
+                return Err(self.connectionReset());
+            };
+            entry.replaying = false;
+            entry.loaded = true;
+            entry.lastTouched = Instant::now();
+            entry.browserSessionId = None;
+            if let Some(history) = projected {
+                entry.messages = history.messages;
+                if !history.title.is_empty() {
+                    entry.title = history.title;
+                }
+            }
+            let needAgyTimes = self.vendor.id() == AcpVendorId::Agy
+                && entry.messages.iter().any(|m| m.createdAt == 0);
+            // 重新载入后 agy 改用新注入的条目，旧授权吊销。
+            let replaced = std::mem::replace(&mut entry.toolkitGrant, grant);
+            if !configOptions.is_empty() {
+                entry.configOptions = configOptions;
+                entry.legacyModes = legacyModes;
+                // 换了进程，旧进程合成的权限项作废，下面 `alignPreset` 按新进程的上报重新合成。
+                entry.presetMode = false;
+            }
+            if tier.is_some() {
+                entry.tier = tier.clone();
+            }
+            (replaced, needAgyTimes)
+        };
+        let metaChanged = {
+            let mut meta = self.meta.lock();
+            let changed = meta.authState != AcpAuthState::Authenticated;
+            meta.authState = AcpAuthState::Authenticated;
+            changed
+        };
+        let tierChanged = if tier.is_some() {
+            let mut meta = self.meta.lock();
+            let changed = meta.tier.as_ref().map(|t| (&t.id, &t.name))
+                != tier.as_ref().map(|t| (&t.id, &t.name));
+            meta.tier = tier;
+            changed
+        } else {
+            false
+        };
+        if metaChanged || tierChanged {
+            self.broadcast(AcpStreamEvent::Status {
+                status: self.buildStatus(true),
+            });
+        }
+
+        if needAgyTimes {
+            self.fillReplayTimes(sessionId, previousTurns).await;
+        }
+        self.revokeGrant(replaced);
+        self.applyRememberedMode(conn, sessionId).await;
+        self.alignPreset(conn, sessionId).await;
+        self.evictIdleWorkspaceSessions(dirStr, sessionId);
+        Ok(())
+    }
+
+    /// 确保目标会话已在所属工程的活跃 `agy acp` 进程中就绪：
+    /// 若该工程进程曾重启或工具包开关变化导致 `loaded == false`，先自动补做 `session/load` 与工具包注入，
+    /// 避免向未载入该会话的新进程直发 `session/prompt` 或 `session/set_config_option`。
+    async fn ensureSessionReady(
+        self: &Arc<Self>,
+        sessionId: &str,
+    ) -> Result<Arc<AcpConnection>, AcpError> {
+        let loadLock = self.sessionLoadLocks.get(sessionId);
+        let _loadGuard = loadLock.lock().await;
+        self.sessionConnection(sessionId).await
+    }
+
+    /// 调用方已持有该会话的加载锁。
+    async fn sessionConnection(
+        self: &Arc<Self>,
+        sessionId: &str,
+    ) -> Result<Arc<AcpConnection>, AcpError> {
+        let (directory, boundConn, ready) = {
+            let guard = self.sessions.lock();
+            let Some(state) = guard.get(sessionId) else {
+                return Err(AcpError::notFound(
+                    "ACP_SESSION_NOT_FOUND",
+                    format!(
+                        "未找到已打开的 {} 会话，请先新建或打开会话",
+                        self.vendor.id().displayName()
+                    ),
+                ));
+            };
+            let alive = state.conn.as_ref().is_some_and(|c| !c.isClosed());
+            let ready = alive && (state.running() || (state.loaded && !state.replaying));
+            (state.directory.clone(), state.conn.clone(), ready)
+        };
+        if ready
+            && let Some(conn) = boundConn
+            && !conn.isClosed()
+        {
+            return Ok(conn);
+        }
+
+        let conn = self.ensureWorkspaceConnected(&directory).await?;
+        let alreadyLoaded = self.sessions.lock().get(sessionId).is_some_and(|s| {
+            s.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn))
+                && (s.running() || (s.loaded && !s.replaying))
+        });
+        if !alreadyLoaded {
+            self.loadSessionOnConn(&conn, sessionId, &directory, false, false)
+                .await?;
+        }
+        Ok(conn)
+    }
+
+    pub async fn closeSession(
+        self: &Arc<Self>,
+        request: AcpCloseSessionRequest,
+    ) -> Result<(), AcpError> {
+        let sessionId = request.sessionId.trim();
+        if sessionId.is_empty() {
+            return Err(AcpError::bad("ACP_SESSION_INVALID", "sessionId 不能为空"));
+        }
+        let loadLock = self.sessionLoadLocks.get(sessionId);
+        let _loadGuard = loadLock.lock().await;
+        self.cancelPendingForSession(sessionId);
+        let removed = self.sessions.lock().remove(sessionId);
+        self.earlyUpdates.lock().remove(sessionId);
+        let grant = removed.as_ref().and_then(|s| s.toolkitGrant.clone());
+        let boundConn = removed.as_ref().and_then(|s| s.conn.clone());
+        let sessionDir = removed
+            .map(|s| s.directory)
+            .or_else(|| self.sessionDirs.lock().get(sessionId).cloned());
+        self.revokeGrant(grant);
+        self.removeSessionDir(sessionId);
+        self.hideSession(sessionId);
+        self.historyProbes.lock().remove(sessionId);
+        if let Some(conn) = self.findLiveSessionConn(boundConn, sessionDir.as_deref()) {
+            let _ = conn
+                .request(
+                    "session/close",
+                    json!({ "sessionId": sessionId }),
+                    Some(Duration::from_secs(10)),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn setConfigOption(
+        self: &Arc<Self>,
+        sessionId: &str,
+        request: AcpSetConfigRequest,
+    ) -> Result<AcpSetConfigResponse, AcpError> {
+        let conn = self.ensureSessionReady(sessionId).await?;
+        let (isMode, presetMode) = {
+            let guard = self.sessions.lock();
+            match guard.get(sessionId) {
+                Some(state) => (
+                    state
+                        .configOptions
+                        .iter()
+                        .any(|o| o.id == request.configId && isModeOption(o)),
+                    state.presetMode,
+                ),
+                None => (false, false),
+            }
+        };
+        // `dsh` 的权限预设不在 ACP 里：经模型桥交给插件切换，记住哪个非完全访问的预设由前端写 `settings.preset`；完全访问只作用于当前会话、不写设置。
+        if isMode && presetMode {
+            return self.setPresetOption(&conn, sessionId, &request.value).await;
+        }
+        let configOptions = self
+            .applyConfig(&conn, sessionId, &request.configId, &request.value)
+            .await?;
+        if isMode && self.vendor.id() == AcpVendorId::Agy {
+            self.rememberMode(&request.value);
+        }
+        Ok(AcpSetConfigResponse { configOptions })
+    }
+
+    /// 让 agy 切换一个配置项，更新会话状态并广播。模式来自旧版 `modes` 时走 `session/set_mode`；
+    /// `session/set_config_option` 的应答按规范带回全部配置项，没带时只改这一项的当前值。
+    async fn applyConfig(
+        self: &Arc<Self>,
+        conn: &Arc<AcpConnection>,
+        sessionId: &str,
+        configId: &str,
+        value: &str,
+    ) -> Result<Vec<AcpConfigOption>, AcpError> {
+        let legacyMode = self.sessions.lock().get(sessionId).is_some_and(|state| {
+            state.legacyModes && state.configOptions.iter().any(|o| o.id == configId && isModeOption(o))
+        });
+        let returned = if legacyMode {
+            conn.request(
+                "session/set_mode",
+                json!({ "sessionId": sessionId, "modeId": value }),
+                Some(rpcTimeout),
+            )
+            .await
+            .map_err(|err| self.rpcError("ACP_CONFIG_FAILED", err))?;
+            Vec::new()
+        } else {
+            let res = conn
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": sessionId,
+                        "configId": configId,
+                        "value": value,
+                    }),
+                    Some(rpcTimeout),
+                )
+                .await
+                .map_err(|err| self.rpcError("ACP_CONFIG_FAILED", err))?;
+            res.get("configOptions").map(parseConfigOptions).unwrap_or_default()
+        };
+
+        let options = {
+            let mut guard = self.sessions.lock();
+            match guard.get_mut(sessionId) {
+                Some(entry) => {
+                    if returned.is_empty() {
+                        if let Some(option) = entry.configOptions.iter_mut().find(|o| o.id == configId) {
+                            option.currentValue = value.to_owned();
+                        }
+                    } else {
+                        entry.replaceConfigOptions(returned);
+                    }
+                    entry.configOptions.clone()
+                }
+                None => returned,
+            }
+        };
+        self.broadcast(AcpStreamEvent::SessionUpdated {
+            sessionId: sessionId.to_owned(),
+            title: None,
+            configOptions: Some(options.clone()),
+            commands: None,
+            running: None,
+            usage: None,
+            contextUsage: None,
+            plan: None,
+            focus: None,
+            background: None,
+            router: None,
+            browserSessionId: None,
+        });
+        Ok(options)
+    }
+
+    /// 分叉当前 ACP 会话（官方 ACP `session/fork`）：在同工程目录派生出继承上下文的新会话。
+    pub async fn forkSession(
+        self: &Arc<Self>,
+        sessionId: &str,
+    ) -> Result<AcpSessionDetail, AcpError> {
+        if !self.features.fork {
+            return Err(self.unsupported("分叉会话"));
+        }
+        let (directory, sourceTitle, sourceMessages, sourcePlan, sourceContextUsage) = {
+            let guard = self.sessions.lock();
+            let Some(state) = guard.get(sessionId) else {
+                return Err(AcpError::notFound(
+                    "ACP_SESSION_NOT_FOUND",
+                    "未找到可分叉的 Antigravity 会话",
+                ));
+            };
+            (
+                state.directory.clone(),
+                state.title.clone(),
+                state.messages.clone(),
+                state.plan.clone(),
+                state.contextUsage.clone(),
+            )
+        };
+        let conn = self.ensureSessionReady(sessionId).await?;
+        let createGuard = PendingCreationGuard::new(self.clone(), &conn);
+        let (mcpServers, grant) = self.injectFor(&directory);
+        let mut forkParams = json!({
+            "sessionId": sessionId,
+            "cwd": directory,
+            "mcpServers": mcpServers,
+        });
+        self.attachSessionMeta(&mut forkParams, &mcpServers);
+        let res = conn
+            .request("session/fork", forkParams, Some(rpcTimeout))
+            .await
+            .inspect_err(|_| self.revokeGrant(grant.clone()))
+            .map_err(|err| {
+                if self.authError(&err) {
+                    self.meta.lock().authState = AcpAuthState::AuthRequired;
+                    AcpError::authRequired("请先登录官方 Antigravity 账号")
+                } else {
+                    self.rpcError("ACP_FORK_FAILED", err)
+                }
+            })?;
+
+        let Some(newSessionId) = res.get("sessionId").and_then(Value::as_str).map(str::to_owned) else {
+            self.revokeGrant(grant);
+            return Err(AcpError::badGateway("ACP_BAD_RESPONSE", "agy session/fork 未返回 sessionId"));
+        };
+        let (configOptions, legacyModes) = self.sessionOptions(&res);
+        let tier = parseTierInfo(&res);
+        if tier.is_some() {
+            self.meta.lock().tier = tier.clone();
+        }
+
+        let mut state = SessionState::new(newSessionId.clone(), directory.clone());
+        state.loaded = true;
+        state.conn = Some(conn.clone());
+        state.title = if sourceTitle.is_empty() {
+            String::new()
+        } else {
+            format!("{sourceTitle}（分叉）")
+        };
+        state.messages = sourceMessages;
+        state.plan = sourcePlan;
+        state.contextUsage = sourceContextUsage;
+        state.configOptions = configOptions;
+        state.legacyModes = legacyModes;
+        state.tier = tier;
+        state.toolkitGrant = grant;
+        let replaced = {
+            let mut guard = self.sessions.lock();
+            if let Some(early) = self.earlyUpdates.lock().remove(&newSessionId) {
+                early.apply(&mut state);
+            }
+            let replaced = guard
+                .get_mut(&newSessionId)
+                .and_then(|existing| existing.toolkitGrant.take());
+            guard.insert(newSessionId.clone(), state);
+            replaced
+        };
+        drop(createGuard);
+        self.revokeGrant(replaced);
+        self.unhideSession(&newSessionId);
+        self.recordSessionDir(&newSessionId, &directory);
+        self.applyRememberedMode(&conn, &newSessionId).await;
+        self.evictIdleWorkspaceSessions(&directory, &newSessionId);
+        self.buildSessionDetail(&newSessionId)
+    }
+
+    /// 记下主人选定的模式，之后新建与载入的会话都切到它（`A-D12`）。名字像「跳过审批」一类的模式不记，
+    /// 免得新会话默认放行；写盘失败只影响以后的会话，这次切换照样生效。
+    fn rememberMode(&self, value: &str) {
+        let lowered = value.to_ascii_lowercase();
+        if ["bypass", "yolo", "skip", "full"].iter().any(|word| lowered.contains(word)) {
+            return;
+        }
+        let mut current = self.settings.lock();
+        if current.mode == value {
+            return;
+        }
+        current.mode = value.to_owned();
+        let _ = saveSettings(&self.harnessDir, self.vendor.id().filePrefix(), &current);
+    }
+
+    /// 把记下的模式补到刚新建或载入的会话上：agy 的新会话从它自己的默认开始，较早的版本载入时也会退回默认，
+    /// 不补的话切页回来就像被重置了。会话没提供这个模式（如账号不支持 `auto`）就保持原样，切换失败也不影响会话本身。
+    async fn applyRememberedMode(self: &Arc<Self>, conn: &Arc<AcpConnection>, sessionId: &str) {
+        // `dsh` 的权限预设走插件，由 `alignPreset` 对齐；这里只处理 agy 的会话模式。
+        if self.vendor.id() != AcpVendorId::Agy {
+            return;
+        }
+        let wanted = self.settings.lock().mode.clone();
+        if wanted.is_empty() {
+            return;
+        }
+        let configId = {
+            let guard = self.sessions.lock();
+            let Some(option) = guard
+                .get(sessionId)
+                .and_then(|state| state.configOptions.iter().find(|o| isModeOption(o)))
+            else {
+                return;
+            };
+            if option.currentValue == wanted || !option.options.iter().any(|c| c.value == wanted) {
+                return;
+            }
+            option.id.clone()
+        };
+        let _ = self.applyConfig(conn, sessionId, &configId, &wanted).await;
+    }
+
+    // ---------- `dsh` 模型路由插件与权限预设 ----------
+
+    /// 插件经模型桥上报的事件（回调可能在任意线程，这里只做内存更新与广播）。
+    fn onPluginEvent(&self, ticket: &str, event: DshPluginEvent) {
+        if let DshPluginEvent::Live { events } = event {
+            self.onLive(ticket, events);
+            return;
+        }
+        let (change, view) = {
+            let mut routers = self.routers.lock();
+            let Some(entry) = routers.get_mut(ticket) else {
+                return;
+            };
+            (entry.apply(event), entry.view())
+        };
+        self.routerWake.notify_waiters();
+        match change {
+            Change::Nothing => {}
+            Change::Status => self.pushRouterUpdates(&view, None, true),
+            Change::Presets => self.pushRouterUpdates(&view, None, false),
+            Change::Session(sessionId) => self.pushRouterUpdates(&view, Some(&sessionId), false),
+        }
+    }
+
+    /// 结束这些会话的实时尾巴并撤回没定稿的块（回合结束、进程退出）；与实时分片、ACP 更新按同一顺序广播。
+    fn finishLive(&self, sessionIds: &[String]) {
+        let _order = self.liveOrder.lock();
+        let drops: Vec<_> = {
+            let mut sessions = self.sessions.lock();
+            sessionIds.iter().filter_map(|id| sessions.get_mut(id).map(|state| state.live.finish(id))).flatten().collect()
+        };
+        for event in drops {
+            self.broadcast(event);
+        }
+    }
+
+    /// 插件转述的实时生成分片：只认绑在该进程上的会话（插件只能给自己进程里的会话发预览）。
+    fn onLive(&self, ticket: &str, events: Vec<DshLiveEvent>) {
+        let Some(conn) = self.routers.lock().get(ticket).and_then(|entry| entry.conn.clone()) else {
+            return;
+        };
+        let _order = self.liveOrder.lock();
+        let mut out = Vec::new();
+        {
+            let mut sessions = self.sessions.lock();
+            for event in events {
+                let sessionId = match &event {
+                    DshLiveEvent::Start { sessionId, .. } | DshLiveEvent::Delta { sessionId, .. } | DshLiveEvent::End { sessionId, .. } => sessionId,
+                };
+                let Some(state) = sessions.get_mut(sessionId) else {
+                    continue;
+                };
+                if state.replaying || !state.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                    continue;
+                }
+                match &event {
+                    DshLiveEvent::Start { sessionId, attempt } => out.extend(state.live.start(sessionId, attempt)),
+                    DshLiveEvent::Delta { sessionId, attempt, block, kind, text, toolCallId, toolName } => {
+                        let kind = match kind {
+                            DshLiveKind::Thinking => AcpLiveKind::Thinking,
+                            DshLiveKind::Text => AcpLiveKind::Text,
+                            DshLiveKind::Tool => AcpLiveKind::Tool,
+                        };
+                        out.extend(state.live.delta(sessionId, attempt, *block, kind, text, toolCallId.clone(), toolName.clone()));
+                    }
+                    DshLiveEvent::End { sessionId, attempt, committed, messageId } => {
+                        out.extend(state.live.end(sessionId, attempt, *committed, messageId.clone()));
+                    }
+                }
+            }
+        }
+        for event in out {
+            self.broadcast(event);
+        }
+    }
+
+    /// 把一个进程的状态变化推给绑在它上面的会话：`withRouter` 时带上插件状态，模式项有变化时带上新的配置项。
+    fn pushRouterUpdates(&self, view: &RouterView, only: Option<&str>, withRouter: bool) {
+        let Some(conn) = &view.conn else {
+            return;
+        };
+        let mut events = Vec::new();
+        {
+            let mut sessions = self.sessions.lock();
+            for (id, state) in sessions.iter_mut() {
+                if only.is_some_and(|wanted| wanted != id)
+                    || !state.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn))
+                {
+                    continue;
+                }
+                let changed =
+                    state.syncPresetMode(view.presets.as_deref(), view.sessionPresets.get(id).map(String::as_str));
+                if changed || withRouter {
+                    events.push(AcpStreamEvent::SessionUpdated {
+                        sessionId: id.clone(),
+                        title: None,
+                        configOptions: changed.then(|| state.configOptions.clone()),
+                        commands: None,
+                        running: None,
+                        usage: None,
+                        contextUsage: None,
+                        plan: None,
+                        focus: None,
+                        background: None,
+                        router: withRouter.then(|| view.status.clone()),
+                        browserSessionId: None,
+                    });
+                }
+            }
+        }
+        for event in events {
+            self.broadcast(event);
+        }
+    }
+
+    /// 会话所在进程的插件状态；只有 `dsh` 会话才有。连接上没有登记（宿主没有模型桥、登记失败）算 `disabled`。
+    fn routerOf(&self, state: &SessionState) -> Option<AcpRouterStatus> {
+        if self.vendor.id() != AcpVendorId::Dsh {
+            return None;
+        }
+        let conn = state.conn.as_ref()?;
+        let routers = self.routers.lock();
+        Some(
+            routers
+                .values()
+                .find(|entry| entry.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)))
+                .map(RouterEntry::status)
+                .unwrap_or(AcpRouterStatus {
+                    state: AcpRouterState::Disabled,
+                    routes: Vec::new(),
+                }),
+        )
+    }
+
+    /// 连接对应的模型桥登记号（没有插件的进程为 `None`）。
+    fn ticketForConn(&self, conn: &Arc<AcpConnection>) -> Option<String> {
+        self.routers
+            .lock()
+            .iter()
+            .find(|(_, entry)| entry.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)))
+            .map(|(ticket, _)| ticket.clone())
+    }
+
+    /// 记下某会话刚切到的预设并推给页面（插件的 `SessionPreset` 上报与这里的结果通常先后到达，重复的不再广播）。
+    fn recordSessionPreset(&self, ticket: &str, sessionId: &str, preset: &str) {
+        let view = {
+            let mut routers = self.routers.lock();
+            let Some(entry) = routers.get_mut(ticket) else {
+                return;
+            };
+            entry.sessionPresets.insert(sessionId.to_owned(), preset.to_owned());
+            entry.view()
+        };
+        self.pushRouterUpdates(&view, Some(sessionId), false);
+    }
+
+    /// 等插件连上并报出预设表与本会话的当前预设。插件没加载 / 没有登记时立刻返回 `None`；超时则返回已有的快照。
+    async fn waitRouterReady(&self, ticket: &str, sessionId: &str) -> Option<RouterView> {
+        let deadline = Instant::now() + routerWait;
+        loop {
+            let notified = self.routerWake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let view = self.routers.lock().get(ticket).map(RouterEntry::view)?;
+            match view.status.state {
+                AcpRouterState::NotLoaded | AcpRouterState::Disabled => return None,
+                AcpRouterState::Connected if view.presets.is_some() && view.sessionPresets.contains_key(sessionId) => {
+                    return Some(view);
+                }
+                _ => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return (view.status.state == AcpRouterState::Connected).then_some(view);
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    /// 新建或续接 `dsh` 会话后，等插件上报预设，把「权限」项合成进会话，并按设置对齐一次（§4.6）：
+    /// 有记住的预设就切到它；没有记住的预设时只把误留在完全访问上的会话切回 `workspace-write`
+    /// （预设表无此项则回退插件上报的非完全访问默认预设），从不自动切到完全访问（DS-C6）。
+    /// 会话里没有可插入系统提示的机制，对齐的结果只经配置项（盾牌）广播给页面。
+    async fn alignPreset(self: &Arc<Self>, conn: &Arc<AcpConnection>, sessionId: &str) {
+        if self.vendor.id() != AcpVendorId::Dsh {
+            return;
+        }
+        let Some(ticket) = self.ticketForConn(conn) else {
+            return;
+        };
+        let Some(view) = self.waitRouterReady(&ticket, sessionId).await else {
+            return;
+        };
+        // 预设可能在会话绑定到进程之前就报过了：这里主动合成，页面立刻能看到。
+        self.pushRouterUpdates(&view, Some(sessionId), false);
+        let (Some(table), Some(actual)) = (&view.presets, view.sessionPresets.get(sessionId)) else {
+            return;
+        };
+        // 完全访问只由主人在会话里亲手开启，从不自动切过去（DS-C6）；记住的预设也不会是完全访问。
+        let remembered = self.settings.lock().preset.clone();
+        let wanted = if !remembered.is_empty() && remembered != fullAccessPreset {
+            remembered
+        } else if actual == fullAccessPreset {
+            // 回落到基础默认预设；预设表里没有它（用户改过表）就用插件报的默认预设。
+            if table.iter().any(|preset| preset == workspacePreset) {
+                workspacePreset.to_owned()
+            } else {
+                match &view.defaultPreset {
+                    Some(preset) if preset != fullAccessPreset => preset.clone(),
+                    _ => return,
+                }
+            }
+        } else {
+            return;
+        };
+        if &wanted == actual || !table.contains(&wanted) {
+            return;
+        }
+        let Some(host) = self.vendor.modelHost() else {
+            return;
+        };
+        match host.setPreset(&ticket, sessionId, &wanted).await {
+            Ok(()) => self.recordSessionPreset(&ticket, sessionId, &wanted),
+            Err(reason) => tracing::warn!(reason = %reason, "dsh 会话权限预设对齐失败"),
+        }
+    }
+
+    /// `dsh` 会话切换权限预设：经模型桥下发给插件并等回执，成功后同步配置项；失败原样带回插件给的原因（502）。
+    async fn setPresetOption(
+        self: &Arc<Self>,
+        conn: &Arc<AcpConnection>,
+        sessionId: &str,
+        value: &str,
+    ) -> Result<AcpSetConfigResponse, AcpError> {
+        let unavailable = || {
+            AcpError::unavailable(
+                "ACP_CONFIG_FAILED",
+                "模型路由插件未加载，不能切换权限预设",
+            )
+        };
+        let (Some(ticket), Some(host)) = (self.ticketForConn(conn), self.vendor.modelHost()) else {
+            return Err(unavailable());
+        };
+        host.setPreset(&ticket, sessionId, value)
+            .await
+            .map_err(|reason| AcpError::badGateway("ACP_CONFIG_FAILED", reason))?;
+        self.recordSessionPreset(&ticket, sessionId, value);
+        let configOptions = self
+            .sessions
+            .lock()
+            .get(sessionId)
+            .map(|state| state.configOptions.clone())
+            .unwrap_or_default();
+        Ok(AcpSetConfigResponse { configOptions })
+    }
+
+    /// 要求模型桥重算该会话所在进程的 Coda 模型目录（打开模型弹层、页面聚焦时调用）；有变化才会推送。
+    pub fn refreshModels(&self, sessionId: &str) -> Result<(), AcpError> {
+        if self.vendor.id() != AcpVendorId::Dsh {
+            return Err(self.unsupported("模型目录刷新"));
+        }
+        let conn = match self.sessions.lock().get(sessionId) {
+            Some(state) => state.conn.clone(),
+            None => {
+                return Err(AcpError::notFound(
+                    "ACP_SESSION_NOT_FOUND",
+                    format!(
+                        "未找到已打开的 {} 会话，请先新建或打开会话",
+                        self.vendor.id().displayName()
+                    ),
+                ));
+            }
+        };
+        if let Some(conn) = conn {
+            self.refreshCatalogFor(&conn);
+        }
+        Ok(())
+    }
+
+    /// 通知模型桥重算连接所在进程的目录（没有插件的进程什么也不做）。
+    fn refreshCatalogFor(&self, conn: &Arc<AcpConnection>) {
+        if let (Some(ticket), Some(host)) = (self.ticketForConn(conn), self.vendor.modelHost()) {
+            host.refreshCatalog(&ticket);
+        }
+    }
+
+    /// 只处理当前批次的回执。旧回执和仍有在途追加输入的批次不清理卡片与实时片段。
+    fn finishPrompt(&self, sid: String, turnId: Uuid, response: Result<Value, JsonRpcError>) {
+        let usage = response.as_ref().ok().and_then(|val| val.get("usage")).and_then(parseUsage);
+        let response = response.map(|val| {
+            val.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn").to_owned()
+        });
+        let settlement = {
+            let mut sessions = self.sessions.lock();
+            let Some(state) = sessions.get_mut(&sid) else { return; };
+            state.settlePrompt(turnId, response.as_deref().ok(), usage.as_ref())
+        };
+        if matches!(settlement, Settlement::Stale) {
+            return;
+        }
+        let authNeeded = response.as_ref().is_err_and(|error| self.authError(error));
+        if authNeeded {
+            self.meta.lock().authState = AcpAuthState::AuthRequired;
+        }
+        let Settlement::Finished { background } = settlement else { return; };
+
+        self.cancelPendingForSession(&sid);
+        self.finishLive(std::slice::from_ref(&sid));
+        let event = match response {
+            Ok(stopReason) => AcpStreamEvent::TurnDone {
+                sessionId: sid.clone(),
+                stopReason,
+                usage: usage.clone(),
+            },
+            Err(err) => {
+                let code = if authNeeded {
+                    Some("ACP_AUTH_REQUIRED".to_owned())
+                } else if err.code == -32099 {
+                    Some("ACP_EXITED".to_owned())
+                } else {
+                    None
+                };
+                AcpStreamEvent::TurnError {sessionId:sid.clone(),message:err.message,code}
+            }
+        };
+        self.broadcast(event);
+        self.broadcast(turnEvent(sid, false, Some(background), usage));
+    }
+
+    pub async fn promptSession(
+        self: &Arc<Self>,
+        sessionId: &str,
+        request: AcpPromptRequest,
+    ) -> Result<AcpPromptResponse, AcpError> {
+        let directory = {
+            let guard = self.sessions.lock();
+            let Some(state) = guard.get(sessionId) else {
+                return Err(AcpError::notFound(
+                    "ACP_SESSION_NOT_FOUND",
+                    format!(
+                        "未找到已打开的 {} 会话，请先新建或打开会话",
+                        self.vendor.id().displayName()
+                    ),
+                ));
+            };
+            state.directory.clone()
+        };
+
+        let (promptBlocks, displayAttachments) =
+            buildPromptBlocks(&directory, &request.text, &request.attachments)?;
+        if promptBlocks.is_empty() {
+            return Err(AcpError::bad("ACP_EMPTY_PROMPT", "发送内容不能为空"));
+        }
+
+        // 沿用载入锁，把开始与结算的短操作和同名会话的关闭、重开排成同一顺序。
+        let loadLock = self.sessionLoadLocks.get(sessionId);
+        let start = loadLock.lock().await;
+        let conn = self.sessionConnection(sessionId).await?;
+        let messageId = Uuid::new_v4();
+        let userMessage = AcpMessage {
+            id: messageId.to_string(),
+            role: "user".to_owned(),
+            text: request.text,
+            parts: Vec::new(),
+            attachments: displayAttachments,
+            createdAt: nowMs(),
+        };
+
+        // 与断连共用排序锁，避免先发结束、后发迟到的开始。索引写盘和模型桥通知在锁外。
+        let order = self.liveOrder.lock();
+        let (turnId, steered) = {
+            let mut guard = self.sessions.lock();
+            let Some(state) = guard.get_mut(sessionId) else {
+                return Err(AcpError::notFound("ACP_SESSION_NOT_FOUND", "会话不存在"));
+            };
+            if !state.boundTo(&conn) || conn.isClosed() {
+                return Err(self.connectionReset());
+            }
+            let wasRunning = state.running();
+            // 不支持回合中追加输入的内核（`dsh`）：前端把这类输入排队等回合结束，这里是兜底。
+            if wasRunning && !self.features.steering {
+                return Err(AcpError::conflict(
+                    "ACP_TURN_RUNNING",
+                    "上一回合仍在进行，请等它结束后再发送",
+                ));
+            }
+            (state.beginPrompt(messageId, &userMessage), wasRunning)
+        };
+        self.broadcast(AcpStreamEvent::TurnStart {
+            sessionId: sessionId.to_owned(),
+            promptId: request.promptId.filter(|id| Uuid::parse_str(id).is_ok()),
+            userMessage: Some(userMessage),
+        });
+        if !steered {
+            self.broadcast(turnEvent(sessionId.to_owned(), true, Some(false), None));
+        }
+        drop(order);
+
+        // 发提示词前让模型桥重算一次目录（不等结果，有变化才推送）。
+        self.refreshCatalogFor(&conn);
+        // 仅在用户真实发出请求后才登记到工作区会话索引，切换模式空草稿不落左栏。
+        self.unhideSession(sessionId);
+        self.historyProbes.lock().remove(sessionId);
+        self.recordSessionDir(sessionId, &directory);
+
+        // 等待远端回执期间不持锁，允许追加输入、关闭以及取消。
+        drop(start);
+        let hub = self.clone();
+        let sid = sessionId.to_owned();
+        tokio::spawn(async move {
+            let res = conn
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid,
+                        "prompt": promptBlocks,
+                    }),
+                    None,
+                )
+                .await;
+
+            let _finish = loadLock.lock().await;
+            hub.finishPrompt(sid, turnId, res);
+        });
+
+        Ok(AcpPromptResponse {
+            accepted: true,
+            steered,
+        })
+    }
+
+    pub async fn cancelSession(self: &Arc<Self>, sessionId: &str) -> Result<(), AcpError> {
+        self.cancelPendingForSession(sessionId);
+        let (boundConn, directory) = {
+            let guard = self.sessions.lock();
+            guard
+                .get(sessionId)
+                .map(|s| (s.conn.clone(), Some(s.directory.clone())))
+                .unwrap_or((None, None))
+        };
+        if let Some(conn) = self.findLiveSessionConn(boundConn, directory.as_deref()) {
+            conn.notify("session/cancel", json!({ "sessionId": sessionId }))
+                .map_err(|err| self.rpcError("ACP_CANCEL_FAILED", err))?;
+        }
+        // 没有进行中的回合时停的是后台命令与 agy 自己接着的输出（agy 收到 session/cancel 会结束它的命令）：
+        // 不会再有回合结束来收尾，这里直接收起后台运行态。
+        if let Some(state) = self.sessions.lock().get_mut(sessionId)
+            && !state.running()
+        {
+            state.clearBackground();
+        }
+        self.syncBackground(sessionId);
+        Ok(())
+    }
+
+    pub fn replyPermission(
+        &self,
+        sessionId: &str,
+        request: AcpPermissionReplyRequest,
+    ) -> Result<(), AcpError> {
+        let cancelled = request.cancelled.unwrap_or(false) || request.optionId.is_none();
+        let pending = {
+            let mut guard = self.pendingPermissions.lock();
+            let Some(item) = guard.get(&request.requestId) else {
+                return Err(AcpError::notFound(
+                    "ACP_PERMISSION_NOT_FOUND",
+                    "授权请求已过期或已处理",
+                ));
+            };
+            if item.request.sessionId != sessionId {
+                return Err(AcpError::bad(
+                    "ACP_SESSION_MISMATCH",
+                    "授权请求不属于当前会话",
+                ));
+            }
+            // 先校验选项再移除：无效答复不能吞掉请求，否则 agy 一直等不到回复，主人也无法重答。
+            if !cancelled
+                && !item
+                    .request
+                    .options
+                    .iter()
+                    .any(|opt| Some(opt.optionId.as_str()) == request.optionId.as_deref())
+            {
+                return Err(AcpError::bad("ACP_OPTION_INVALID", "无效的授权选项"));
+            }
+            guard.remove(&request.requestId).expect("verified entry")
+        };
+
+        let outcome = if cancelled {
+            json!({ "outcome": { "outcome": "cancelled" } })
+        } else {
+            let optionId = request.optionId.as_deref().unwrap_or("");
+            json!({ "outcome": { "outcome": "selected", "optionId": optionId } })
+        };
+
+        pending
+            .conn
+            .respondResult(pending.rpcId, outcome)
+            .map_err(|err| self.rpcError("ACP_REPLY_FAILED", err))?;
+
+        self.touchActivity(sessionId);
+        self.broadcast(AcpStreamEvent::PermissionResolved {
+            sessionId: sessionId.to_owned(),
+            requestId: request.requestId,
+            optionId: if cancelled { None } else { request.optionId },
+            cancelled,
+        });
+        Ok(())
+    }
+
+    pub fn replyElicit(
+        &self,
+        sessionId: &str,
+        request: AcpElicitReplyRequest,
+    ) -> Result<(), AcpError> {
+        if !self.features.elicit {
+            return Err(self.unsupported("表单提问"));
+        }
+        // 先校验动作再移除挂起项，理由同 replyPermission。
+        let action = match request.action.as_str() {
+            "accept" | "decline" | "cancel" => request.action.clone(),
+            _ => return Err(AcpError::bad("ACP_ELICIT_ACTION_INVALID", "无效的答复动作")),
+        };
+        let pending = {
+            let mut guard = self.pendingElicitations.lock();
+            let Some(item) = guard.get(&request.requestId) else {
+                return Err(AcpError::notFound(
+                    "ACP_ELICIT_NOT_FOUND",
+                    "提问请求已过期或已处理",
+                ));
+            };
+            if !item.request.sessionId.is_empty() && item.request.sessionId != sessionId {
+                return Err(AcpError::bad(
+                    "ACP_SESSION_MISMATCH",
+                    "提问请求不属于当前会话",
+                ));
+            }
+            guard.remove(&request.requestId).expect("verified entry")
+        };
+
+        let result = if action == "accept" {
+            json!({
+                "action": "accept",
+                "content": request.content.unwrap_or_else(|| json!({})),
+            })
+        } else {
+            json!({ "action": action })
+        };
+
+        pending
+            .conn
+            .respondResult(pending.rpcId, result)
+            .map_err(|err| self.rpcError("ACP_REPLY_FAILED", err))?;
+
+        self.touchActivity(sessionId);
+        self.broadcast(AcpStreamEvent::ElicitResolved {
+            sessionId: sessionId.to_owned(),
+            requestId: request.requestId,
+            action,
+        });
+        Ok(())
+    }
+
+    /// 主人刚答了卡片，agy 随后才接着输出：收尾计时从这里重新算，免得刚答完就收起后台运行态。
+    fn touchActivity(&self, sessionId: &str) {
+        if let Some(state) = self.sessions.lock().get_mut(sessionId) {
+            state.lastActivity = Instant::now();
+        }
+    }
+
+    fn hasPendingCards(&self, sessionId: &str) -> bool {
+        self.pendingPermissions.lock().values().any(|p| p.request.sessionId == sessionId)
+            || self.pendingElicitations.lock().values().any(|e| e.request.sessionId == sessionId)
+    }
+
+    /// 后台运行态变了就推给页面。
+    fn syncBackground(&self, sessionId: &str) {
+        let changed = {
+            let mut guard = self.sessions.lock();
+            let Some(state) = guard.get_mut(sessionId) else {
+                return;
+            };
+            let now = state.backgroundNow();
+            (now != state.background).then(|| {
+                state.background = now;
+                now
+            })
+        };
+        if let Some(active) = changed {
+            self.broadcast(backgroundEvent(sessionId.to_owned(), active));
+        }
+    }
+
+    /// agy 自己接着输出时的收尾计时：安静满 `autonomousQuiet`、且没有待处理的授权或提问卡片时算它说完。
+    fn spawnSettle(self: &Arc<Self>, sessionId: String) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let waitingCard = hub.hasPendingCards(&sessionId);
+                let wait = {
+                    let mut guard = hub.sessions.lock();
+                    let Some(state) = guard.get_mut(&sessionId) else {
+                        return;
+                    };
+                    if !state.autonomous {
+                        return;
+                    }
+                    let quiet = state.lastActivity.elapsed();
+                    if quiet < autonomousQuiet {
+                        autonomousQuiet - quiet
+                    } else if waitingCard {
+                        autonomousQuiet
+                    } else {
+                        state.autonomous = false;
+                        break;
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+            hub.syncBackground(&sessionId);
+        });
+    }
+
+    pub async fn shutdown(&self) {
+        self.disconnectAll().await;
+        self.streams.lock().clear();
+    }
+
+    /// 这条 JSON-RPC 错误是否表示要登录：只对有认证流程的供应商成立（`dsh` 没有，`-32000` 对它只是普通失败）。
+    fn authError(&self, err: &JsonRpcError) -> bool {
+        self.features.auth && isAuthRequiredError(err)
+    }
+
+    /// JSON-RPC 错误转成路由错误；没有认证流程的供应商不映射成「请先登录」。
+    fn rpcError(&self, code: &'static str, err: JsonRpcError) -> AcpError {
+        if self.features.auth {
+            return mapRpcError(code, err);
+        }
+        if err.code == -32098 {
+            return AcpError::timeout(err.message);
+        }
+        AcpError::badGateway(code, err.message)
+    }
+
+    pub fn pulseSnapshot(&self) -> AcpPulseSnapshot {
+        let sessions = self.sessions.lock();
+        let sessionDirs = self.sessionDirs.lock();
+        let pendingPermissions = self.pendingPermissions.lock();
+        let pendingElicitations = self.pendingElicitations.lock();
+
+        let running = sessions
+            .values()
+            .filter(|s| s.running())
+            .map(|s| AcpPulseRunningSession {
+                sessionId: s.sessionId.clone(),
+                directory: s.directory.clone(),
+                title: s.title.clone(),
+                startedAtMs: s.startedAtMs(),
+            })
+            .collect();
+
+        let resolveDir = |sessionId: &str| -> String {
+            sessions
+                .get(sessionId)
+                .map(|s| s.directory.clone())
+                .or_else(|| sessionDirs.get(sessionId).cloned())
+                .unwrap_or_default()
+        };
+
+        let mut pending = Vec::new();
+        for p in pendingPermissions.values() {
+            pending.push(AcpPulsePendingItem {
+                kind: "permission",
+                requestId: p.request.requestId.clone(),
+                sessionId: p.request.sessionId.clone(),
+                directory: resolveDir(&p.request.sessionId),
+                title: p.request.title.clone(),
+                toolName: p.request.toolName.clone(),
+            });
+        }
+        for e in pendingElicitations.values() {
+            pending.push(AcpPulsePendingItem {
+                kind: "elicit",
+                requestId: e.request.requestId.clone(),
+                sessionId: e.request.sessionId.clone(),
+                directory: resolveDir(&e.request.sessionId),
+                title: e.request.message.clone(),
+                toolName: String::new(),
+            });
+        }
+
+        AcpPulseSnapshot {
+            vendor: self.vendor.id().asStr(),
+            running,
+            pending,
+        }
+    }
+
+    /// 取消归属指定连接的待决授权与提问卡片，不影响其他工程的连接。
+    fn cancelPendingForConn(&self, conn: &Arc<AcpConnection>) {
+        let permIds: Vec<String> = self
+            .pendingPermissions
+            .lock()
+            .iter()
+            .filter(|(_, p)| Arc::ptr_eq(&p.conn, conn))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in permIds {
+            if let Some(p) = self.pendingPermissions.lock().remove(&id) {
+                self.broadcast(AcpStreamEvent::PermissionResolved {
+                    sessionId: p.request.sessionId,
+                    requestId: p.request.requestId,
+                    optionId: None,
+                    cancelled: true,
+                });
+            }
+        }
+        let elicitIds: Vec<String> = self
+            .pendingElicitations
+            .lock()
+            .iter()
+            .filter(|(_, e)| Arc::ptr_eq(&e.conn, conn))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in elicitIds {
+            if let Some(e) = self.pendingElicitations.lock().remove(&id) {
+                self.broadcast(AcpStreamEvent::ElicitResolved {
+                    sessionId: e.request.sessionId,
+                    requestId: e.request.requestId,
+                    action: "cancel".to_owned(),
+                });
+            }
+        }
+    }
+
+    fn cancelPendingForSession(&self, sessionId: &str) {
+        let permIds: Vec<String> = self
+            .pendingPermissions
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.request.sessionId == sessionId)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in permIds {
+            if let Some(p) = self.pendingPermissions.lock().remove(&id) {
+                let _ = p
+                    .conn
+                    .respondResult(p.rpcId, json!({ "outcome": { "outcome": "cancelled" } }));
+                self.broadcast(AcpStreamEvent::PermissionResolved {
+                    sessionId: sessionId.to_owned(),
+                    requestId: id,
+                    optionId: None,
+                    cancelled: true,
+                });
+            }
+        }
+        let elicitIds: Vec<String> = self
+            .pendingElicitations
+            .lock()
+            .iter()
+            .filter(|(_, e)| e.request.sessionId == sessionId)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in elicitIds {
+            if let Some(e) = self.pendingElicitations.lock().remove(&id) {
+                let _ = e
+                    .conn
+                    .respondResult(e.rpcId, json!({ "action": "cancel" }));
+                self.broadcast(AcpStreamEvent::ElicitResolved {
+                    sessionId: sessionId.to_owned(),
+                    requestId: id,
+                    action: "cancel".to_owned(),
+                });
+            }
+        }
+    }
+
+    /// 仅在前端需要完整详情时复制一次可见消息，重连和配置同步无需构造详情。
+    pub(super) fn relayView(&self, sessionId: &str) -> Result<(AcpSessionDetail, bool), AcpError> {
+        let fullAccess = self.settings.lock().fullAccess;
+        Ok((self.buildSessionDetail(sessionId)?, fullAccess))
+    }
+
+    fn buildSessionDetail(&self, sessionId: &str) -> Result<AcpSessionDetail, AcpError> {
+        let pendingPermissions = self
+            .pendingPermissions
+            .lock()
+            .values()
+            .filter(|p| p.request.sessionId == sessionId)
+            .map(|p| p.request.clone())
+            .collect();
+        let pendingElicitations = self
+            .pendingElicitations
+            .lock()
+            .values()
+            .filter(|e| e.request.sessionId == sessionId)
+            .map(|e| e.request.clone())
+            .collect();
+        let sessions = self.sessions.lock();
+        let state = sessions.get(sessionId)
+            .ok_or_else(|| AcpError::notFound("ACP_SESSION_NOT_FOUND", "会话已关闭"))?;
+        Ok(AcpSessionDetail {
+            sessionId: state.sessionId.clone(),
+            directory: state.directory.clone(),
+            title: state.title.clone(),
+            running: state.running(),
+            background: state.background,
+            configOptions: state.configOptions.clone(),
+            commands: state.commands.clone(),
+            tier: state.tier.clone(),
+            messages: state.messages.clone(),
+            pendingPermissions,
+            pendingElicitations,
+            usage: state.usage.clone(),
+            contextUsage: state.contextUsage.clone(),
+            plan: state.plan.clone(),
+            focus: state.focus.clone(),
+            stopReason: state.stopReason.clone(),
+            codexWriterBusy: None,
+            router: self.routerOf(state),
+            browserSessionId: state.browserSessionId.clone(),
+            live: state.live.snapshot(),
+        })
+    }
+
+    fn recordSessionDir(&self, sessionId: &str, directory: &str) {
+        let snapshot = {
+            let mut guard = self.sessionDirs.lock();
+            if guard.get(sessionId).is_some_and(|cur| cur == directory) {
+                return;
+            }
+            guard.insert(sessionId.to_owned(), directory.to_owned());
+            guard.clone()
+        };
+        let _ = saveSessionDirs(&self.harnessDir, self.vendor.id().filePrefix(), &snapshot);
+    }
+
+    fn removeSessionDir(&self, sessionId: &str) {
+        let snapshot = {
+            let mut guard = self.sessionDirs.lock();
+            if guard.remove(sessionId).is_none() {
+                return;
+            }
+            guard.clone()
+        };
+        let _ = saveSessionDirs(&self.harnessDir, self.vendor.id().filePrefix(), &snapshot);
+    }
+
+    fn hideSession(&self, sessionId: &str) {
+        let snapshot = {
+            let mut guard = self.hiddenSessions.lock();
+            if !guard.insert(sessionId.to_owned()) {
+                return;
+            }
+            if guard.len() > maxHiddenSessions {
+                let overflow = guard.len() - maxHiddenSessions;
+                let victims: Vec<String> = guard
+                    .iter()
+                    .filter(|id| id.as_str() != sessionId)
+                    .take(overflow)
+                    .cloned()
+                    .collect();
+                for victim in victims {
+                    guard.remove(&victim);
+                }
+            }
+            guard.clone()
+        };
+        let _ = saveHiddenSessions(&self.harnessDir, self.vendor.id().filePrefix(), &snapshot);
+    }
+
+    fn unhideSession(&self, sessionId: &str) {
+        let snapshot = {
+            let mut guard = self.hiddenSessions.lock();
+            if !guard.remove(sessionId) {
+                return;
+            }
+            guard.clone()
+        };
+        let _ = saveHiddenSessions(&self.harnessDir, self.vendor.id().filePrefix(), &snapshot);
+    }
+
+    fn spawnInboundLoop(
+        self: &Arc<Self>,
+        conn: Arc<AcpConnection>,
+        mut rx: mpsc::UnboundedReceiver<InboundMessage>,
+        spec: LaunchSpec,
+    ) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    InboundMessage::Notification { method, params } => {
+                        if method == "session/update" {
+                            hub.handleSessionUpdate(&conn, &params);
+                        }
+                    }
+                    InboundMessage::Request { id, method, params } => {
+                        hub.handleInboundRequest(&conn, id, &method, &params);
+                    }
+                    InboundMessage::Reply { waiter, result } => {
+                        let _ = waiter.send(result);
+                    }
+                    InboundMessage::Closed { stderr } => {
+                        // 进程已退出：删临时文件，并交还供应商（吊销登记号等）。
+                        hub.releaseSpec(&spec);
+                        let (stillTracked, anyConnected) = {
+                            let mut pool = hub.conns.lock();
+                            let removed = pool.removeConn(&conn);
+                            (removed, pool.hasAlive())
+                        };
+                        // 仅在全部连接都已断开时才写入全局 lastError，避免单工程异常退出污染其他正常工程的状态。
+                        if stillTracked && !anyConnected && !stderr.is_empty() {
+                            hub.meta.lock().lastError =
+                                Some((Some("ACP_EXITED".to_owned()), stderr.clone()));
+                        }
+                        hub.cancelPendingForConn(&conn);
+
+                        let label = hub.vendor.id().processLabel();
+                        let exitMsg = if stderr.is_empty() {
+                            format!("{label} 进程意外断开")
+                        } else {
+                            format!("{label} 进程意外断开：{stderr}")
+                        };
+                        let statusChanged = hub.disconnectSessions(Some(&conn), &exitMsg);
+                        if stillTracked || statusChanged {
+                            let status = hub.buildStatus(anyConnected);
+                            hub.broadcast(AcpStreamEvent::Status { status });
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn handleInboundRequest(
+        self: &Arc<Self>,
+        conn: &Arc<AcpConnection>,
+        id: Value,
+        method: &str,
+        params: &Value,
+    ) {
+        match method {
+            "session/request_permission" => {
+                let requestId = Uuid::new_v4().to_string();
+                let Some(mut perm) = parsePermissionRequest(requestId.clone(), params) else {
+                    let _ = conn.respondResult(id, json!({ "outcome": { "outcome": "cancelled" } }));
+                    return;
+                };
+                // `dsh` 的授权请求只带 `toolCallId`，工具名与参数在先到的 `tool_call` 通知里：从会话里已有的工具调用补全。
+                if perm.title.is_empty()
+                    && perm.toolName.is_empty()
+                    && let Some(tool) = self
+                        .sessions
+                        .lock()
+                        .get(&perm.sessionId)
+                        .and_then(|state| state.findTool(&perm.toolCallId).cloned())
+                {
+                    perm.toolName = tool.name;
+                    perm.title = tool.title;
+                    perm.kind = tool.kind;
+                    perm.args = tool.args;
+                    perm.diffs = tool.diffs;
+                }
+                // 本会话读过远端不可信内容：去掉「总是允许」类选项，卡片标出提示（`T-D10`）。
+                if self.sessionTainted(&perm.sessionId) {
+                    perm.tainted = true;
+                    perm.options.retain(|o| o.kind != "allow_always");
+                }
+                self.pendingPermissions.lock().insert(
+                    requestId,
+                    PendingPermission {
+                        request: perm.clone(),
+                        rpcId: id,
+                        conn: conn.clone(),
+                    },
+                );
+                let sessionId = perm.sessionId.clone();
+                self.broadcast(AcpStreamEvent::PermissionRequested { permission: perm });
+                self.noteActivity(&sessionId);
+            }
+            "elicitation/create" | "session/elicit" if self.features.elicit => {
+                // 只声明了表单模式：其他模式（如 url）按规范回 -32602；不写 mode 的旧构建按表单处理。
+                if params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode != "form") {
+                    let _ = conn.respondError(id, -32602, "Coda Harness 只支持表单提问");
+                    return;
+                }
+                let requestId = Uuid::new_v4().to_string();
+                let Some(elicit) = parseElicitRequest(requestId.clone(), params) else {
+                    let _ = conn.respondResult(id, json!({ "action": "cancel" }));
+                    return;
+                };
+                self.pendingElicitations.lock().insert(
+                    requestId,
+                    PendingElicit {
+                        request: elicit.clone(),
+                        rpcId: id,
+                        conn: conn.clone(),
+                    },
+                );
+                let sessionId = elicit.sessionId.clone();
+                self.broadcast(AcpStreamEvent::ElicitRequested { elicit });
+                self.noteActivity(&sessionId);
+            }
+            _ => {
+                let _ = conn.respondError(id, -32601, &format!("未实现的客户端方法：{method}"));
+            }
+        }
+    }
+
+    /// 回合外 agy 发来卡片：同样算它自己接着在做事。
+    fn noteActivity(self: &Arc<Self>, sessionId: &str) {
+        let settle = self.sessions.lock().get_mut(sessionId).is_some_and(SessionState::noteActivity);
+        self.syncBackground(sessionId);
+        if settle {
+            self.spawnSettle(sessionId.to_owned());
+        }
+    }
+
+    fn bufferEarlyUpdate(
+        &self,
+        conn: &Arc<AcpConnection>,
+        sessionId: &str,
+        kind: &str,
+        update: &serde_json::Map<String, Value>,
+    ) {
+        if !matches!(
+            kind,
+            "config_option_update"
+                | "current_mode_update"
+                | "available_commands_update"
+                | "usage_update"
+                | "plan"
+                | "plan_update"
+                | "plan_removed"
+                | "session_info_update"
+        ) {
+            return;
+        }
+        let connPtr = Arc::as_ptr(conn) as usize;
+        let mut early = self.earlyUpdates.lock();
+        let creating = self.creatingConns.lock();
+        if creating.get(&connPtr).copied().unwrap_or(0) == 0 {
+            return;
+        }
+        drop(creating);
+
+        let now = Instant::now();
+        early.retain(|_, item| now.saturating_duration_since(item.updatedAt) < earlyUpdateTtl);
+        if !early.contains_key(sessionId)
+            && early.len() >= maxEarlyUpdates
+            && let Some(oldestKey) = early
+                .iter()
+                .min_by_key(|(_, item)| item.updatedAt)
+                .map(|(k, _)| k.clone())
+        {
+            early.remove(&oldestKey);
+        }
+        let entry = early
+            .entry(sessionId.to_owned())
+            .or_insert_with(|| EarlySessionUpdates::new(connPtr));
+        entry.connPtr = connPtr;
+        entry.updatedAt = now;
+        entry.record(kind, update);
+    }
+
+    fn handleSessionUpdate(self: &Arc<Self>, conn: &Arc<AcpConnection>, params: &Value) {
+        let Some(obj) = params.as_object() else {
+            return;
+        };
+        let Some(sessionId) = obj.get("sessionId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(update) = obj.get("update").and_then(Value::as_object) else {
+            return;
+        };
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return;
+        };
+
+        // 只读历史探测期间的回放通知只记是否读到实际内容，不写入内存会话表，也不向外广播。
+        {
+            let mut probing = self.probingSessions.lock();
+            if let Some(entry) = probing.get_mut(sessionId) {
+                if isReadableHistoryUpdate(kind, update) {
+                    entry.sawHistory = true;
+                }
+                return;
+            }
+        }
+
+        let order = self.liveOrder.lock();
+        let (broadcastEvents, settle) = {
+            let mut guard = self.sessions.lock();
+            let Some(state) = guard.get_mut(sessionId) else {
+                // 不为未知或已关闭会话创建条目，仅在连接还有在途创建时暂存配置。
+                self.bufferEarlyUpdate(conn, sessionId, kind, update);
+                return;
+            };
+            // 同名会话可能已交给新进程。只看连接身份，不能按 loaded 过滤载入中的回放。
+            if !state.boundTo(conn) {
+                return;
+            }
+            state.applyUpdate(kind, update)
+        };
+        for event in broadcastEvents {
+            self.broadcast(event);
+        }
+        drop(order);
+        self.syncBackground(sessionId);
+        if settle {
+            self.spawnSettle(sessionId.to_owned());
+        }
+    }
+}
+
+/// 只带后台运行态的会话更新。
+fn backgroundEvent(sessionId: String, active: bool) -> AcpStreamEvent {
+    AcpStreamEvent::SessionUpdated {
+        sessionId,
+        title: None,
+        configOptions: None,
+        commands: None,
+        running: None,
+        usage: None,
+        contextUsage: None,
+        plan: None,
+        focus: None,
+        background: Some(active),
+        router: None,
+        browserSessionId: None,
+    }
+}
+
+/// 探测失败类的错误码（找不到可执行文件、探测命令失败）：探测重新成功后清掉。
+fn isProbeFailureCode(code: &str) -> bool {
+    code.ends_with("_NOT_FOUND")
+        || code.ends_with("_PROBE_FAILED")
+        || matches!(code, "AGY_ACP_UNSUPPORTED" | "AGY_PATH_INVALID")
+}
+
+/// 删除启动描述里列出的临时文件；已不存在或删除失败都不影响会话。
+fn removeCleanupFiles(spec: &LaunchSpec) {
+    for path in &spec.cleanup {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn encodeEvent(event: &AcpStreamEvent) -> Option<Bytes> {
+    let mut bytes = serde_json::to_vec(event).ok()?;
+    bytes.push(b'\n');
+    Some(Bytes::from(bytes))
+}
+
+fn workspaceKey(dir: &str) -> String {
+    let canonical =
+        coda_core::path::canonicalizePath(Path::new(dir)).unwrap_or_else(|_| PathBuf::from(dir));
+    let text = canonical.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+/// 仅在本批列表内复用目录比较结果。完全相同的路径不触发文件系统查询。
+fn directoryMatcher(target: &str) -> impl FnMut(&str) -> bool + '_ {
+    let mut canonical = None;
+    let mut matched = HashMap::new();
+    move |cwd| {
+        if cwd == target {
+            return true;
+        }
+        if let Some(found) = matched.get(cwd) {
+            return *found;
+        }
+        let targetKey = canonical.get_or_insert_with(|| workspaceKey(target));
+        let found = workspaceKey(cwd) == *targetKey;
+        matched.insert(cwd.to_owned(), found);
+        found
+    }
+}
+
+fn pathsEqual(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    workspaceKey(a) == workspaceKey(b)
+}
+
+fn mapDirError(err: crate::WorkspaceDirError) -> AcpError {
+    match err {
+        crate::WorkspaceDirError::NotAbsolute => AcpError::bad("PATH_INVALID", "工作区目录必须为绝对路径"),
+        crate::WorkspaceDirError::WindowsPosixPath => {
+            AcpError::bad("PATH_INVALID", "Windows 下请使用本机绝对路径或 WSL UNC 路径")
+        }
+        crate::WorkspaceDirError::NotFound => AcpError::notFound("PATH_NOT_FOUND", "工作区目录不存在"),
+        crate::WorkspaceDirError::NotDirectory => {
+            AcpError::bad("PATH_INVALID", "指定路径不是目录")
+        }
+    }
+}
+
+fn mapRpcError(code: &'static str, err: JsonRpcError) -> AcpError {
+    if isAuthRequiredError(&err) {
+        return AcpError::authRequired("请先登录官方 Antigravity 账号");
+    }
+    if err.code == -32098 {
+        return AcpError::timeout(err.message);
+    }
+    AcpError::badGateway(code, err.message)
+}
+
+fn loadSettings(harnessDir: &Path, prefix: &str) -> AcpSettings {
+    let path = harnessDir.join(format!("{prefix}Settings.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return AcpSettings::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn saveSettings(harnessDir: &Path, prefix: &str, settings: &AcpSettings) -> Result<(), AcpError> {
+    std::fs::create_dir_all(harnessDir)
+        .map_err(|e| AcpError::unavailable("SETTINGS_WRITE_FAILED", format!("创建目录失败：{e}")))?;
+    let path = harnessDir.join(format!("{prefix}Settings.json"));
+    let tmp = harnessDir.join(format!("{prefix}Settings.{}.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|e| AcpError::unavailable("SETTINGS_WRITE_FAILED", format!("序列化失败：{e}")))?;
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| AcpError::unavailable("SETTINGS_WRITE_FAILED", format!("写入设置失败：{e}")))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| AcpError::unavailable("SETTINGS_WRITE_FAILED", format!("保存设置失败：{e}")))?;
+    Ok(())
+}
+
+fn loadHiddenSessions(harnessDir: &Path, prefix: &str) -> HashSet<String> {
+    let path = harnessDir.join(format!("{prefix}HiddenSessions.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashSet::new();
+    };
+    serde_json::from_slice::<Vec<String>>(&bytes)
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn saveHiddenSessions(harnessDir: &Path, prefix: &str, set: &HashSet<String>) -> Result<(), AcpError> {
+    std::fs::create_dir_all(harnessDir)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("创建目录失败：{e}")))?;
+    let path = harnessDir.join(format!("{prefix}HiddenSessions.json"));
+    let tmp = harnessDir.join(format!("{prefix}HiddenSessions.{}.tmp", Uuid::new_v4()));
+    let mut list: Vec<&str> = set.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    let bytes = serde_json::to_vec(&list)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("序列化失败：{e}")))?;
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("写入隐藏索引失败：{e}")))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("保存隐藏索引失败：{e}")))?;
+    Ok(())
+}
+
+fn loadSessionDirs(harnessDir: &Path, prefix: &str) -> HashMap<String, String> {
+    let path = harnessDir.join(format!("{prefix}Sessions.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn saveSessionDirs(harnessDir: &Path, prefix: &str, map: &HashMap<String, String>) -> Result<(), AcpError> {
+    std::fs::create_dir_all(harnessDir)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("创建目录失败：{e}")))?;
+    let path = harnessDir.join(format!("{prefix}Sessions.json"));
+    let tmp = harnessDir.join(format!("{prefix}Sessions.{}.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec(map)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("序列化失败：{e}")))?;
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("写入索引失败：{e}")))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| AcpError::unavailable("INDEX_WRITE_FAILED", format!("保存索引失败：{e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+// 测试进度直接打到终端，不走诊断日志。
+#[allow(clippy::disallowed_macros)]
+mod tests {
+    use super::*;
+    use crate::acp::agy::AgyVendor;
+
+    #[test]
+    fn workspaceKeyNormalizesEquivalentDirs() {
+        let base = std::env::temp_dir().join(format!("coda-acp-key-{}", Uuid::new_v4()));
+        let dirA = base.join("ProjA");
+        let dirB = base.join("ProjB");
+        std::fs::create_dir_all(&dirA).expect("create dirA");
+        std::fs::create_dir_all(&dirB).expect("create dirB");
+
+        let aStr = dirA.to_string_lossy().into_owned();
+        let aWithDot = dirA.join(".").to_string_lossy().into_owned();
+        let bStr = dirB.to_string_lossy().into_owned();
+
+        assert_eq!(workspaceKey(&aStr), workspaceKey(&aWithDot));
+        assert!(pathsEqual(&aStr, &aWithDot));
+        assert_ne!(workspaceKey(&aStr), workspaceKey(&bStr));
+        assert!(!pathsEqual(&aStr, &bStr));
+
+        #[cfg(windows)]
+        {
+            let upper = aStr.to_ascii_uppercase();
+            let lower = aStr.to_ascii_lowercase();
+            assert_eq!(workspaceKey(&upper), workspaceKey(&lower));
+            assert!(pathsEqual(&upper, &lower));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn controlGuardTracksInFlightCount() {
+        let base = std::env::temp_dir().join(format!("coda-acp-ctrl-{}", Uuid::new_v4()));
+        let hub = AcpHub::new(base.clone(), "0.0.0-test", Arc::new(AgyVendor));
+        assert_eq!(hub.conns.lock().controlUsers, 0);
+        {
+            hub.conns.lock().controlUsers += 1;
+            let _g1 = ControlGuard::new(hub.clone());
+            assert_eq!(hub.conns.lock().controlUsers, 1);
+            {
+                hub.conns.lock().controlUsers += 1;
+                let _g2 = ControlGuard::new(hub.clone());
+                assert_eq!(hub.conns.lock().controlUsers, 2);
+            }
+            assert_eq!(hub.conns.lock().controlUsers, 1);
+        }
+        assert_eq!(hub.conns.lock().controlUsers, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn connectingGuardCleansUpSlotAndNotifiesOnDrop() {
+        let base = std::env::temp_dir().join(format!("coda-acp-slot-{}", Uuid::new_v4()));
+        let hub = AcpHub::new(base.clone(), "0.0.0-test", Arc::new(AgyVendor));
+        let (tx, rx) = watch::channel(false);
+        let waiter = rx.clone();
+        hub.conns
+            .lock()
+            .workspaces
+            .insert("proj-a".to_owned(), ConnSlot::Connecting(rx.clone()));
+        {
+            let _guard = ConnectingGuard::new(hub.clone(), Some("proj-a".to_owned()), tx, rx);
+            assert!(hub.conns.lock().workspaces.contains_key("proj-a"));
+            assert!(!*waiter.borrow());
+        }
+        assert!(!hub.conns.lock().workspaces.contains_key("proj-a"));
+        assert!(*waiter.borrow());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 实机验收（需本机已安装并登录官方 `agy`）：验证 `AcpHub` 按工程目录隔离 `agy acp` 进程，
+    /// 不会跨工程串台 `Active Workspaces` / `AGENTS.md`，也不会混入宿主进程启动目录，并在建会话后退休控制连接。
+    #[tokio::test]
+    #[ignore]
+    async fn realAgyIsolatesWorkspacesAcrossProjects() {
+        let base = std::env::temp_dir().join(format!("coda-acp-e2e-{}", Uuid::new_v4()));
+        let harnessDir = base.join("harnessData");
+        let dirA = base.join("projA");
+        let dirB = base.join("projB");
+        std::fs::create_dir_all(&harnessDir).expect("create harnessDir");
+        std::fs::create_dir_all(&dirA).expect("create dirA");
+        std::fs::create_dir_all(&dirB).expect("create dirB");
+        std::fs::write(dirA.join("AGENTS.md"), "MARKER_HUB_ONLY_A").expect("write A rules");
+        std::fs::write(dirB.join("AGENTS.md"), "MARKER_HUB_ONLY_B").expect("write B rules");
+
+        let hub = AcpHub::new(harnessDir, "0.0.0-test", Arc::new(AgyVendor));
+        let status = hub.status(true).await;
+        assert!(status.available, "本机需安装官方 agy");
+        assert_eq!(status.authState, AcpAuthState::Authenticated, "本机 agy 需已登录");
+
+        let mut stream = hub.openStream();
+        let sessA = hub
+            .createSession(AcpCreateSessionRequest {
+                directory: dirA.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("create session A");
+        let sessB = hub
+            .createSession(AcpCreateSessionRequest {
+                directory: dirB.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("create session B");
+
+        {
+            let pool = hub.conns.lock();
+            assert_eq!(pool.workspaces.len(), 2, "两个工程应各自拥有独立 agy acp 进程");
+            assert!(pool.control.is_none(), "工程连接就绪后应退休控制连接");
+        }
+
+        hub.promptSession(
+            &sessB.sessionId,
+            AcpPromptRequest {
+                promptId: None,
+                text: "List every path in Active Workspaces and any MARKER_HUB_* strings in your rules. Reply in 1 line, no tool calls.".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .expect("prompt session B");
+
+        let mut reply = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let line = tokio::time::timeout_at(deadline, stream.lines.recv())
+                .await
+                .expect("等待 agy 回复超时")
+                .expect("事件流意外关闭");
+            let event: Value = serde_json::from_slice(&line).expect("解析事件");
+            let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+            let sid = event.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            if sid != sessB.sessionId {
+                continue;
+            }
+            match kind {
+                "acp.turn.text" => {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        reply.push_str(delta);
+                    }
+                }
+                "acp.turn.done" => break,
+                "acp.turn.error" => {
+                    let message = event
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    panic!("session B 返回错误：{message}");
+                }
+                _ => {}
+            }
+        }
+        eprintln!("session B reply: {reply}");
+
+        assert!(reply.contains("projB"), "应包含当前工程 projB：{reply}");
+        assert!(
+            reply.contains("MARKER_HUB_ONLY_B"),
+            "应包含当前工程规则 MARKER_HUB_ONLY_B：{reply}"
+        );
+        assert!(
+            !reply.contains("projA") && !reply.contains("MARKER_HUB_ONLY_A"),
+            "不得混入其他工程 projA 或其规则：{reply}"
+        );
+        if let Ok(hostCwd) = std::env::current_dir() {
+            let hostNorm = coda_core::path::canonicalizePath(&hostCwd).unwrap_or(hostCwd);
+            let dirBNorm = coda_core::path::canonicalizePath(&dirB).unwrap_or_else(|_| dirB.clone());
+            if !dirBNorm.starts_with(&hostNorm) {
+                let hostLower = hostNorm.to_string_lossy().to_ascii_lowercase();
+                let hostSlash = hostLower.replace('\\', "/");
+                let replyLower = reply.to_ascii_lowercase();
+                let replySlash = replyLower.replace('\\', "/");
+                assert!(
+                    !replyLower.contains(&hostLower) && !replySlash.contains(&hostSlash),
+                    "不得混入宿主启动目录：{reply}"
+                );
+            }
+        }
+
+        let _ = hub
+            .closeSession(AcpCloseSessionRequest {
+                sessionId: sessA.sessionId,
+            })
+            .await;
+        let _ = hub
+            .closeSession(AcpCloseSessionRequest {
+                sessionId: sessB.sessionId,
+            })
+            .await;
+        hub.shutdown().await;
+        assert!(!hub.conns.lock().hasAlive(), "shutdown 后应无残留连接");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

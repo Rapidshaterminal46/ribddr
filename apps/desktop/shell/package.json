@@ -1,0 +1,20 @@
+{
+  "name": "@coda/desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/dev.ts",
+    "build": "bun scripts/packageTauri.ts",
+    "package": "bun scripts/release.ts --packageOnly",
+    "stage:tauri": "bun scripts/build.ts",
+    "package:tauri": "bun scripts/packageTauri.ts",
+    "typecheck": "tsc --project tsconfig.json"
+  },
+  "dependencies": {
+    "@coda/contracts": "workspace:*",
+    "@coda/file": "workspace:*"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2"
+  }
+}

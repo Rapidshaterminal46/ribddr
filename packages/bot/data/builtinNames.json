@@ -1,0 +1,57 @@
+{
+  "tool": [
+    "askUser",
+    "assetOperator",
+    "biliEyes",
+    "browser",
+    "canvas",
+    "documents",
+    "ffmpeg",
+    "files",
+    "fishPet",
+    "harnessRemote",
+    "mailbox",
+    "mediaGeneration",
+    "notionImport",
+    "permissionConnector",
+    "pluginBuilder",
+    "qqOfficial",
+    "qqOnebot",
+    "skillOperator",
+    "webFetch",
+    "webSearch",
+    "workspace"
+  ],
+  "node": [
+    "audioGenerationNode",
+    "audioNode",
+    "director3dNode",
+    "fileNode",
+    "frameAnalysisNode",
+    "imageGenerationNode",
+    "imageNode",
+    "textNode",
+    "videoGenerationNode",
+    "videoNode"
+  ],
+  "ext": [
+    "ext-canvasNode",
+    "ext-excel",
+    "ext-image",
+    "ext-md",
+    "ext-media",
+    "ext-pdf",
+    "ext-ppt",
+    "ext-txt",
+    "ext-word"
+  ],
+  "skill": [
+    "canvas",
+    "episodeWorkflow",
+    "memoryImport",
+    "workflow"
+  ],
+  "agent": [
+    "storyboardTeam"
+  ]
+}

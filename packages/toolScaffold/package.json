@@ -1,0 +1,34 @@
+{
+  "name": "@coda/tools-scaffold",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./backend": { "types": "./src/backend.ts", "bun": "./src/backend.ts" },
+    "./runtime": "./src/runtime.ts",
+    "./client": "./src/client.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@coda/agent-kernel": "workspace:*",
+    "@coda/asr": "workspace:*",
+    "@coda/contracts": "workspace:*",
+    "@coda/file": "workspace:*",
+    "@coda/host": "workspace:*",
+    "@coda/ffmpeg": "workspace:*",
+    "@coda/providers": "workspace:*",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "vite": "^8.2.4",
+    "zod": "^4.6.6",
+    "@coda/media": "workspace:*"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.42",
+    "element-plus": "^2.14.5",
+    "axios": "^1.20.0",
+    "@form-create/element-ui": "^3"
+  }
+}

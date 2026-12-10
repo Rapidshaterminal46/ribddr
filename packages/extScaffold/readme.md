@@ -1,0 +1,158 @@
+# 文档扩展脚手架
+
+文档页使用 Dockview 管理标签、分屏与关闭流程。`packages/ext/*` 中每个工作区子包提供一种文件编辑器、预览器或工作台节点展示器。扩展只接收宿主提供的 `context`，不导入 `apps/desktop/web/src`。
+
+## 创建扩展
+
+在仓库根目录执行：
+
+```sh
+bun run create:ext myEditor   # 等同 bun packages/extScaffold/create.ts myEditor
+bun install
+bun run --cwd packages/ext/myEditor typecheck
+bun run --cwd packages/ext/myEditor build
+```
+
+参数是小驼峰名称，不带 `ext-`；例如 `myEditor` 生成 ID `ext-myEditor` 和包名 `@coda/ext-myeditor`。已有同名目录时拒绝创建。命令只创建目录和文件，不隐式安装依赖、构建或修改宿主配置。
+
+写入中途失败时保留已创建文件，不递归删除回滚。
+
+```text
+packages/ext/myEditor/
+  package.json
+  tsconfig.json
+  viteConfig.ts
+  readme.md
+  src/
+    metadata.ts
+    index.ts
+    index.vue
+```
+
+生成的组件可直接编辑文本，并演示由扩展自己声明的图标和字号设置。修改 `src/metadata.ts` 的扩展显示名、图标、文件后缀与配置规则，再实现 `src/index.vue` 的内容。
+
+## 扩展声明
+
+以 `packages/extScaffold/index.ts`、`src/runtime.ts` 与 `create.ts` 为准，配套 `package.json`、`src/metadata.ts` 与首行清单示例如下：
+
+```json
+{
+  "name": "@coda/ext-myeditor",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "build": "vite build --config viteConfig.ts",
+    "dev": "vite build --config viteConfig.ts --watch",
+    "typecheck": "vue-tsc --noEmit"
+  }
+}
+```
+
+```ts
+// src/metadata.ts
+import type { ExtDefinition } from "@coda/ext-scaffold/runtime";
+
+export default {
+  id: "ext-myEditor",
+  displayName: "我的编辑器",
+  description: "我的编辑器文件扩展。",
+  author: "Coda Bot",
+  repository: "https://github.com/ZASENJC/codabot",
+  license: "MIT",
+  environments: ["desktop", "web"],
+  icon: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>'),
+  extensions: ["txt"],
+  resourceKind: "file",
+  text: true,
+  configRules: [{ type: "inputNumber", field: "fontSize", title: "字号", value: 14, props: { min: 10, max: 32, step: 1 } }],
+} satisfies Omit<ExtDefinition, "load">;
+```
+
+构建后写入 `build/ext/ext-myEditor.umd.js` 首行的元数据格式：
+
+```js
+/*! codaExt:{"schemaVersion":1,"type":"ext","apiVersion":1,"displayName":"我的编辑器","description":"我的编辑器文件扩展。","version":"0.1.0","author":"Coda Bot","repository":"https:\u002f\u002fgithub.com\u002fZASENJC\u002fcodabot","license":"MIT","readme":"# myEditor\n...","environments":["desktop","web"],"id":"ext-myEditor","extensions":["txt"],"resourceKind":"file","text":true,"icon":"data:image\u002fsvg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3C%2Fsvg%3E","configRules":[{"type":"inputNumber","field":"fontSize","title":"字号","value":14,"props":{"min":10,"max":32,"step":1}}]} */
+```
+
+入口 `src/index.ts` 将声明与组件加载函数组合：
+
+```ts
+import { defineExt } from "@coda/ext-scaffold/runtime";
+import metadata from "./metadata";
+
+export default defineExt({ ...metadata, load: () => import("./index.vue") });
+```
+
+`id` 在所有扩展中唯一，格式为 `ext-` 加小驼峰名称（最多 96 个字符），例如 `ext-image`、`ext-canvasNode`；目录与变量仍使用小驼峰。`extensions` 最多 64 项，每项为不超过 32 个字符的不带点小写字母或数字且不可重复。`resourceKind` 为 `file` 或 `canvasNode`，工作台节点扩展允许空后缀数组。文本编辑器设置 `text: true`，宿主才会预载文本并开放文档读写能力；图片等二进制预览省略此标记。公共字段 `description`（最多 4000 字符）、`author`（最多 100 字符）、`repository`（无凭据的 `https://` 地址，最多 2048 字符，旧 `github` 字段已移除、不兼容）、`license`（最多 64 字符，未填写时取 `package.json.license`）与 `environments`（`"desktop"`、`"web"`，缺省 `["desktop"]`；`"web"` 仅为清单兼容保留，线上 Web 已移除工作台，扩展当前只在桌面加载）按 `@coda/contracts/pluginManifest` 统一校验。
+
+可选 `icon` 是图片 URL（最多 64 KiB），允许 `http:`、`https:`，或 SVG、PNG、JPEG、WebP、GIF、AVIF 的 `data:image` URL。图标随扩展产物声明，宿主只按图片展示；未声明时使用通用文件图标。内置扩展和生成模板使用内嵌 SVG，无需额外图片请求。
+
+可选 `configRules` 复用插件管理现有的 form-create `Rule[]`，每条 `rule.value` 提供默认值，不另建设置 schema。规则必须可序列化为 JSON，最多 100 项；不能包含函数。未声明或空数组时不显示该扩展的设置入口。
+
+布局 `children` 和条件 `control[].rule` 中的字段同样保存。隐藏且未提交的条件字段不触发服务端必填校验。
+
+宿主从 `data/ext/` 枚举已安装且启用的扩展，按需加载 UMD 产物和 `load()` 返回的组件，无需修改 web 工作区依赖或静态注册表。同一后缀有多个可用扩展时，宿主弹出“打开方式”选择，可设置默认关联；文件树右键“打开方式”可以重新选择。脚手架不会自动覆盖原有文件关联。
+
+## 组件上下文
+
+```ts
+import type { ExtContext } from "@coda/ext-scaffold/runtime";
+
+const props = defineProps<{ context: ExtContext }>();
+```
+
+| 字段 | 用途 |
+| --- | --- |
+| `resource` | 资源身份，包括工作区目录、相对路径、标签名；工作台节点另含 `nodeId`。 |
+| `files` | 固定到资源工作区的文件能力，包含 `read`、`readText`、`readJson`、`write`、`writeJson`、`list`、`rename`、`copy`、`reveal`、`remove`、`mkdir`、`acquireUrl`。 |
+| `text`、`loading`、`error`、`dirty` | 宿主管理的文本与加载、保存状态。通过 `updateText()` 提交编辑；不要直接修改宿主状态，`loading` 同时表示文件操作期间暂停编辑。 |
+| `active` | 文档页是否激活；工作台节点据此挂载或释放展示，媒体组件可据此暂停。 |
+| `config` | 当前扩展配置，包含规则默认值和已保存值；宿主在市场设置更新后同步。不要直接修改以代替保存。 |
+| `saveConfig(config)` | 保存当前扩展声明的配置并更新宿主状态，失败抛出异常。市场设置使用同一持久化入口。 |
+| `updateText(text)` | 更新当前标签文本，由宿主管理保存队列，不另起一份自动保存。 |
+| `flushSave()` | 等待当前标签的修改保存完成，失败抛出异常。 |
+| `writeClipboardText(text)` | 通过宿主的桌面或浏览器剪贴板能力复制文本。 |
+| `openFile(path)` | 打开同一工作区的相对路径，由宿主管理文件关联、节点映射和标签去重。 |
+| `location` | 可选的当前视图定位请求，包含从 1 开始的 `line`、`column`、待选中 `query` 和变化标记 `revision`。扩展监听后定位自身编辑器；不参与正文保存。 |
+| `mountNode(element)` | 仅工作台节点提供。将原节点界面展示到元素，返回释放展示的方法；卸载时须调用。 |
+
+文本保存支持 UTF-8（有或无 BOM）和带 BOM 的 UTF-16 LE/BE，并保留原编码。不支持的编码会拒绝打开，不修改原文件。宿主保存前核对读取时的文件版本；发现外部修改时停止覆盖，保留当前编辑内容，供用户选择载入磁盘版本或另存副本。扩展应通过 `context.updateText(text)` 编辑当前文档，不要调用 `context.files.write()` 绕过宿主的编码、保存队列和冲突保护。
+
+同一文件可以在多个分屏视图展示，正文与保存状态共用一个会话。组件应监听 `context.text` 接收另一视图的修改，光标、查找与编辑模式保留在各自组件中。关闭一个视图不会取消其他视图的保存；工作台节点保留唯一运行实例，分屏仅移动其视图。
+
+二进制预览通过 `context.files.acquireUrl(path)` 取得 `{ url: Promise<string>, release() }`。无论加载完成与否，资源切换或组件卸载时都要调用 `release()`。不要自行撤销共享 URL。文件操作失败须交给界面呈现，路径必须为当前工作区内的相对路径。
+
+`files.copy(path, target)` 只在此工作区内复制，目标已存在时拒绝覆盖；目录复制禁止符号链接，失败可能保留部分目标内容，错误数据中的 `partial` 与 `target` 会说明。`files.reveal(path)` 只允许电脑本机主人（桌面客户端或本机开发页面）调用，Linux 打开所在目录，移动端与远程访问会被拒绝。
+
+## 共享 Markdown 编辑依赖
+
+Tiptap、marked 与 DOMPurify 通过构建配置的 external 复用宿主 `window.codaTiptapHost`，与节点共用同一份清单；版本、共享模块、具名导入写法与按需加载规则见 [节点脚手架 · 共享依赖与插件侧复用](../nodeScaffold/readme.md#共享依赖与插件侧复用)。
+
+## 独立构建与开发
+
+`viteConfig.ts` 使用共享配置：
+
+```ts
+import { createExtConfig } from "@coda/ext-scaffold";
+import metadata from "./src/metadata.ts";
+
+export default createExtConfig(metadata, import.meta.url);
+```
+
+声明文件不导入组件，避免配置打包器提前解析 Vue 文件。每次重建重新读取声明及其依赖，后缀、图标与设置变更会同步进入 UMD 元数据；修改扩展 ID 后须重启构建。
+
+产物为 `build/ext/<id>.umd.js`，例如 `build/ext/ext-image.umd.js`，包含 `codaExt` JSON 元数据注释、版本、说明文档和自动注入的组件样式。产物导出 `window.codaExts[id]`，结构为 `ExtDefinition`。Vue、Element Plus 与语言状态（`@coda/i18n/vue`）经 external 复用宿主全局 `codaExtHost`，由 `packages/workbench/src/workspace/panels/document/extensions.ts` 设置。
+
+运行时使用 `@coda/ext-scaffold/runtime`；构建配置使用 `@coda/ext-scaffold`，避免把 Vite 与文件系统代码打包到浏览器。Element Plus 的基础样式由宿主加载，扩展自身的组件样式会打入产物。
+
+`bun run --cwd packages/ext/myEditor dev` 持续构建，并把产物原子替换到 `data/ext/`，供本机插件管理与文档宿主读取。`NODE_ENV=dev` 或 `--mode development` 的单次构建同样同步；生产构建只输出 `build/ext/`。根目录 `bun run build:ext` 先清空 `build/ext/` 再构建全部扩展，`bun run dev:plugins` 构建全部节点、扩展与团队并同步到 `data/`。
+
+首行 `/*! codaExt:<JSON> */` 元数据由 `createPluginManifest` 与 `pluginHeader("ext", ...)` 生成，包含 `schemaVersion: 1`、`type: "ext"`、`apiVersion: 1`、`displayName`、可选 `description`、严格 SemVer `version`（取自 `package.json.version`）、`author`、可选 `repository`、可选 `license`（取自 `metadata.ts` 或 `package.json.license`）、`readme`、`environments` 以及扩展专属字段 `id`、`extensions`、`resourceKind`、可选 `text`、可选 `icon` 和 `configRules`。`load` 留在运行时导出，不写入 JSON 元数据。宿主严格校验新格式首行，不做旧版兼容回退。桌面内置同步与卸载保留（`bundled.json` 与 `.removed`）及安装版本比较（HTTP `409`）见 [`docs/developerWhitepaper.md`](../../docs/developerWhitepaper.md)。
+
+
+---
+
+[📡 free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

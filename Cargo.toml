@@ -1,0 +1,21 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[workspace]
+resolver = "3"
+members = ["apps/ios", "apps/desktop/shell", "crates/codaBundler", "crates/codaContracts", "crates/codaCore", "crates/codaDocs", "crates/codaHarness", "crates/codaHarness/agent", "crates/codaHost", "crates/codaKernel", "crates/codaMobile", "crates/codaNews", "crates/codaPluginHost", "crates/codaRemoteDesktop", "crates/codaRuntime", "crates/codaScience", "crates/codaWork"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+license = "MIT"
+
+# 远端助手专用：体积优先的静态构建（`cargo build --profile agent -p coda-harness-agent --target <musl 目标>`），其他包不受影响。
+[profile.agent]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package.coda-remote-desktop]
+opt-level = 2

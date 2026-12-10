@@ -1,0 +1,865 @@
+//! 桌面组合根。公开入口、私有后台投递与回合查询共享同一个宿主注册表。
+#![allow(non_snake_case, non_upper_case_globals)]
+#[cfg(feature = "bot")]
+mod background;
+pub(crate) mod catalog;
+pub use crate::policy::protectedPaths;
+mod children;
+mod execution;
+mod goal;
+mod groupMember;
+mod history;
+pub(crate) mod inputs;
+mod locale;
+pub(crate) use locale::Language;
+#[cfg(feature = "bot")]
+mod mailbox;
+mod mcpRun;
+mod mcpSource;
+pub(crate) mod operations;
+pub mod memory;
+pub(crate) mod model;
+mod modules;
+#[cfg(feature = "bot")]
+mod permissions;
+pub(crate) mod reads;
+mod resources;
+#[cfg(feature = "harness")]
+pub(crate) mod recall;
+mod runs;
+mod single;
+#[cfg(feature = "harness")]
+mod syncGate;
+mod toolAccess;
+use crate::{
+    dispatch::{NativeDispatch, RequestContext, RequestSource},
+    history::{HistoryDirectory, WorkHistory},
+    interactions::Interactions,
+    management::{ActiveHistory, HistoryTarget, ManagementHost, WorkAction},
+    model::ModelAuthority,
+    settings::readJson,
+    turn::{
+        Entry, PairedRoots, PreparedTurn, TurnError, TurnHost, TurnRequest, TurnSignals, Turns,
+        single::SingleSessions,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use coda_core::{
+    lease::Leases,
+    storage::{ScopedFiles, StorageError},
+};
+use coda_kernel::KernelError;
+use execution::Execution;
+use parking_lot::Mutex;
+use runs::ActiveRunSnapshot;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+};
+use uuid::Uuid;
+
+// `runs` 与 `dispatch` 经类型擦除断开 `DesktopHost ↔ Execution / NativeDispatch` 的具体类型环，
+// 避免 rustc 在检查含 `&DesktopHost` 的 `async fn` 时于多路自反图上反复展开 `Send`/`Sync` 自动 trait 证明。
+type AnyWeak = Weak<dyn std::any::Any + Send + Sync>;
+
+#[derive(Clone)]
+pub struct DesktopHost {
+    data: PathBuf,
+    bots: PathBuf,
+    model: Option<ModelAuthority>,
+    interactions: Arc<Interactions>,
+    runs: Arc<runs::RunRegistry>,
+    sessionClient: String,
+    bundleTools: Option<PathBuf>,
+    protectedRoots: Vec<PathBuf>,
+    #[cfg_attr(not(any(feature = "work", feature = "science")), allow(dead_code))]
+    appVersion: String,
+    memory: Arc<crate::memory::MemoryStore>,
+    mcp: Option<Arc<crate::mcpClient::McpClients>>,
+    plugins: Option<Arc<crate::plugins::PluginRuntime>>,
+    pageControl: Option<Arc<crate::registry::control::PageControl>>,
+    media: Option<Arc<crate::media::NativeMediaTasks>>,
+    #[cfg(feature = "harness")]
+    pub(crate) recall: Arc<recall::Grants>,
+    botRegistry: Arc<crate::bot::registry::BotRegistryStore>,
+    pub(crate) continuityIndex: Arc<crate::continuity::IndexCache>,
+    activity: Arc<crate::activity::ActivityRegistry>,
+    dispatch: Arc<std::sync::OnceLock<AnyWeak>>,
+    rooms: Weak<reads::RoomSlot>,
+    // 未装配、显式无控制面（routes）和已装配三个状态，弱引用失效不能按未启用处理。
+    operations: Arc<std::sync::OnceLock<Option<operations::Bindings>>>,
+    mobile: Arc<std::sync::atomic::AtomicBool>,
+    userHome: Arc<std::sync::OnceLock<PathBuf>>,
+    vaultProfile: Arc<std::sync::OnceLock<String>>,
+    scienceMemories: Arc<
+        parking_lot::Mutex<std::collections::HashMap<PathBuf, Arc<crate::memory::MemoryStore>>>,
+    >,
+    /// QQ 会话独立记忆库（docs/imConnectorDesign.md §7），按会话目录缓存。
+    qqChatMemories: Arc<
+        parking_lot::Mutex<std::collections::HashMap<PathBuf, Arc<crate::memory::MemoryStore>>>,
+    >,
+    #[cfg(feature = "science")]
+    scienceOutbound: Arc<std::sync::OnceLock<Arc<coda_science::outbound::ScienceOutbound>>>,
+    #[cfg(feature = "work")]
+    workspaceHub: Arc<std::sync::OnceLock<Arc<crate::workspaceCollab::WorkspaceHub>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    browser: Arc<std::sync::OnceLock<Arc<crate::executors::browser::NativeBrowserBridge>>>,
+}
+
+impl DesktopHost {
+    pub(crate) fn nativeMedia(&self) -> Option<&Arc<crate::media::NativeMediaTasks>> {
+        self.media.as_ref()
+    }
+
+    pub fn setMobile(&self, mobile: bool) {
+        self.mobile
+            .store(mobile, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn isMobile(&self) -> bool {
+        self.mobile.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn setUserHome(&self, home: PathBuf) {
+        let _ = self.userHome.set(home);
+    }
+
+    pub fn setVaultProfile(&self, profile: impl Into<String>) {
+        let _ = self.vaultProfile.set(profile.into());
+    }
+
+    #[cfg_attr(not(feature = "work"), allow(dead_code))]
+    pub(crate) fn pageControl(&self) -> Option<&Arc<crate::registry::control::PageControl>> {
+        self.pageControl.as_ref()
+    }
+
+    #[cfg(feature = "work")]
+    pub fn workspaceHub(&self) -> coda_work::WorkResult<Arc<crate::workspaceCollab::WorkspaceHub>> {
+        if let Some(existing) = self.workspaceHub.get() {
+            return Ok(existing.clone());
+        }
+        let profile = self
+            .vaultProfile
+            .get()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| coda_work::WorkError::unavailable("凭据库配置尚未就绪，请稍后重试"))?;
+        let created = Arc::new(crate::workspaceCollab::WorkspaceHub::new(
+            self.data.clone(),
+            profile,
+        )?);
+        let _ = self.workspaceHub.set(created.clone());
+        Ok(self.workspaceHub.get().cloned().unwrap_or(created))
+    }
+
+    /// 注入共享的原生浏览器执行器，以便临时对话关闭时同步回收对应浏览器会话。
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn setBrowser(&self, browser: Arc<crate::executors::browser::NativeBrowserBridge>) {
+        let _ = self.browser.set(browser);
+    }
+
+    pub fn activity(&self) -> &Arc<crate::activity::ActivityRegistry> {
+        &self.activity
+    }
+
+    pub(crate) fn existingGroupRooms(&self) -> Option<Arc<crate::groupRoom::GroupRoomHub>> {
+        self.rooms.upgrade()?.lock().clone()
+    }
+
+    pub(crate) fn openGroupRoom(&self, file: &str) -> Result<Arc<crate::groupRoom::GroupRoom>, TurnError> {
+        use crate::turn::shutdown::Shutdown;
+        let dispatch = self.dispatch().ok_or_else(Shutdown::error)?;
+        let shutdown = &dispatch.turns().shutdown;
+        let _entry = shutdown.enter()?;
+        let rooms = self.rooms.upgrade().ok_or_else(Shutdown::error)?;
+        let hub = {
+            let mut slot = rooms.lock();
+            if shutdown.stopped.is_cancelled() {
+                return Err(Shutdown::error());
+            }
+            slot.get_or_insert_with(|| {
+                crate::groupRoom::GroupRoomHub::new(self.roomServices(), shutdown.stopped.clone())
+            }).clone()
+        };
+        hub.getOrOpen(file)
+    }
+
+    pub(crate) fn botsDir(&self) -> &Path {
+        &self.bots
+    }
+
+    pub(crate) fn mcpClients(&self) -> Option<&Arc<crate::mcpClient::McpClients>> {
+        self.mcp.as_ref()
+    }
+
+    pub(crate) fn userHomeDir(&self) -> Option<PathBuf> {
+        self.userHome.get().cloned().or_else(std::env::home_dir)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn browserBridge(
+        &self,
+    ) -> Option<Arc<crate::executors::browser::NativeBrowserBridge>> {
+        self.browser.get().cloned()
+    }
+
+    pub(crate) fn shutdownEnter(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.dispatch()?.turns().shutdown.enter().ok()
+    }
+
+    pub(crate) fn isGroupBotFile(&self, file: &str) -> bool {
+        let Ok(reg) = readJson(&self.bots, "bots.json") else {
+            return false;
+        };
+        reg["bots"][file]["members"].is_array()
+    }
+
+    pub(crate) fn readBotMeta(&self, file: &str) -> Result<Value> {
+        let reg = readJson(&self.bots, "bots.json")?;
+        Ok(reg["bots"][file].clone())
+    }
+
+    pub(crate) async fn defaultBotModelId(&self) -> Result<String> {
+        let conf = self.settings()?;
+        if let Some(m) = conf
+            .pointer("/settings/botLastModel/modelId")
+            .or_else(|| conf.pointer("/settings/botLastModel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(m.to_owned());
+        }
+        if let Some(authority) = self.model.as_ref()
+            && let Ok(catalog) = authority.listTextCatalog(true, None, false).await
+            && let Some(id) = catalog
+                .iter()
+                .find(|m| m["streaming"].as_bool() == Some(true))
+                .and_then(|m| m["modelId"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(id.to_owned());
+        }
+        self.defaultOnlineAccountModelId().await
+    }
+
+    pub(crate) async fn defaultOnlineAccountModelId(&self) -> Result<String> {
+        let conf = self.settings()?;
+        if let Some(m) = conf
+            .pointer("/settings/botLastModel/modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("custom:"))
+        {
+            return Ok(m.to_owned());
+        }
+        if let Some(authority) = self.model.as_ref()
+            && let Ok(catalog) = authority.listTextCatalog(false, None, false).await
+            && let Some(id) = catalog
+                .iter()
+                .find(|m| {
+                    m["streaming"].as_bool() == Some(true)
+                        && m["modelId"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with("custom:"))
+                })
+                .and_then(|m| m["modelId"].as_str())
+        {
+            return Ok(id.to_owned());
+        }
+        anyhow::bail!("当前没有可用的在线账号流式模型，请先登录账号或为该成员配置可用模型")
+    }
+
+    pub(crate) fn weakDispatch(&self) -> Weak<NativeDispatch> {
+        self.dispatch()
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn dispatch(&self) -> Option<Arc<NativeDispatch>> {
+        self.dispatch
+            .get()?
+            .upgrade()?
+            .downcast::<NativeDispatch>()
+            .ok()
+    }
+
+    pub(crate) fn account(
+        &self,
+    ) -> Option<&Arc<coda_core::desktopAccount::DesktopAccountAuthority>> {
+        self.model.as_ref().map(ModelAuthority::account)
+    }
+
+    pub(crate) fn model(&self) -> Option<&ModelAuthority> {
+        self.model.as_ref()
+    }
+
+    pub(crate) fn memory(&self) -> &Arc<crate::memory::MemoryStore> {
+        &self.memory
+    }
+
+    /// 打开并缓存指定论文工作区垂直隔离的 `MemoryStore`（落盘 `<workspaceDir>/.coda/science/memories/`，绝不与个人全局库或其他论文工作区共享）。
+    pub fn scienceMemoryStore(
+        &self,
+        workspaceDir: &Path,
+    ) -> Result<Arc<crate::memory::MemoryStore>> {
+        let canonical = coda_core::path::canonicalizePath(workspaceDir)
+            .map_err(|_| anyhow::anyhow!("论文工作区目录不存在或无法访问"))?;
+        let conf = self.settings()?;
+        let memCfg = crate::memory::parseSettingsConfig(&conf);
+        {
+            let map = self.scienceMemories.lock();
+            if let Some(existing) = map.get(&canonical) {
+                let _ = existing.configureFull(memCfg);
+                return Ok(existing.clone());
+            }
+        }
+        let dotCoda = canonical.join(".coda");
+        if std::fs::symlink_metadata(&dotCoda).is_ok_and(|m| m.is_symlink()) {
+            anyhow::bail!("论文工作区内部目录不能是符号链接");
+        }
+        let sciRoot = dotCoda.join("science");
+        if std::fs::symlink_metadata(&sciRoot).is_ok_and(|m| m.is_symlink()) {
+            anyhow::bail!("论文工作区科研目录不能是符号链接");
+        }
+        let store = Arc::new(
+            crate::memory::MemoryStore::openWorkspaceAfterDrain(
+                &sciRoot,
+                canonical.clone(),
+                || Ok(()),
+            )
+            .map_err(|e| anyhow::anyhow!(e.message))?,
+        );
+        store
+            .configureFull(memCfg)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        crate::memory::ensureGitExclude(&canonical, true);
+        let mut map = self.scienceMemories.lock();
+        if let Some(raced) = map.get(&canonical) {
+            return Ok(raced.clone());
+        }
+        map.insert(canonical, store.clone());
+        Ok(store)
+    }
+
+    /// 打开并缓存 QQ 会话独立记忆库（`<会话目录>/.memory/`），每次取用时按当前「设置 → 记忆」与会话的「向量检索」开关重新配置。
+    pub fn qqChatMemoryStore(
+        &self,
+        chatDir: &Path,
+        vector: bool,
+    ) -> Result<Arc<crate::memory::MemoryStore>> {
+        let conf = self.settings()?;
+        let memCfg = crate::memory::parseSettingsConfig(&conf);
+        let cached = self.qqChatMemories.lock().get(chatDir).cloned();
+        if let Some(existing) = cached {
+            existing
+                .configureQqChat(memCfg, vector)
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            return Ok(existing);
+        }
+        for path in [chatDir.to_path_buf(), chatDir.join(".memory")] {
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                anyhow::bail!("QQ 会话记忆目录不能是符号链接");
+            }
+        }
+        let store = Arc::new(
+            crate::memory::MemoryStore::openQqChat(chatDir)
+                .map_err(|e| anyhow::anyhow!(e.message))?,
+        );
+        store
+            .configureQqChat(memCfg, vector)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut map = self.qqChatMemories.lock();
+        if let Some(raced) = map.get(chatDir) {
+            return Ok(raced.clone());
+        }
+        map.insert(chatDir.to_path_buf(), store.clone());
+        Ok(store)
+    }
+
+    /// 删除会话记忆前从缓存取出并排空关闭。
+    pub async fn closeQqChatMemoryStore(&self, chatDir: &Path) {
+        let taken = self.qqChatMemories.lock().remove(chatDir);
+        if let Some(store) = taken {
+            let _ = store.closeForHandoff().await;
+        }
+    }
+
+    /// 当全局记忆配置更新时，同步刷新所有已打开的论文工作区记忆库配置并返回其实例列表以便触发后台向量补齐。
+    pub fn refreshScienceMemoryStores(
+        &self,
+        config: &crate::memory::MemoryConfig,
+    ) -> Vec<Arc<crate::memory::MemoryStore>> {
+        let stores: Vec<Arc<crate::memory::MemoryStore>> =
+            self.scienceMemories.lock().values().cloned().collect();
+        for st in &stores {
+            let _ = st.configureFull(config.clone());
+        }
+        stores
+    }
+
+    pub(crate) fn dataDir(&self) -> &Path {
+        &self.data
+    }
+
+    #[cfg(feature = "science")]
+    pub(crate) fn scienceOutbound(&self) -> Result<Arc<coda_science::outbound::ScienceOutbound>> {
+        if let Some(existing) = self.scienceOutbound.get() {
+            return Ok(existing.clone());
+        }
+        let created = Arc::new(
+            coda_science::outbound::ScienceOutbound::new()
+                .map_err(|e| anyhow::anyhow!(e.message))?,
+        );
+        let _ = self.scienceOutbound.set(created.clone());
+        Ok(self.scienceOutbound.get().cloned().unwrap_or(created))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn routes(
+    data: PathBuf,
+    bots: PathBuf,
+    model: Option<ModelAuthority>,
+    bundleTools: Option<PathBuf>,
+    protectedRoots: Vec<PathBuf>,
+    appVersion: String,
+    memory: Arc<crate::memory::MemoryStore>,
+    mcp: Option<Arc<crate::mcpClient::McpClients>>,
+    plugins: Option<Arc<crate::plugins::PluginRuntime>>,
+) -> Result<Arc<NativeDispatch>> {
+    let (dispatch, host) = routesWithRegistry(
+        data,
+        bots,
+        model,
+        bundleTools,
+        protectedRoots,
+        appVersion,
+        memory,
+        mcp,
+        plugins,
+        None,
+        None,
+    )?;
+    let _ = host.operations.set(None);
+    Ok(dispatch)
+}
+
+/// N3-C：装配桌面组合根并返回共享的 `DesktopHost`，供原生对外 `/mcp` 复用同一套回合与工具注册。
+#[allow(clippy::too_many_arguments)]
+pub fn routesWithRegistry(
+    data: PathBuf,
+    bots: PathBuf,
+    model: Option<ModelAuthority>,
+    bundleTools: Option<PathBuf>,
+    protectedRoots: Vec<PathBuf>,
+    appVersion: String,
+    memory: Arc<crate::memory::MemoryStore>,
+    mcp: Option<Arc<crate::mcpClient::McpClients>>,
+    plugins: Option<Arc<crate::plugins::PluginRuntime>>,
+    pageControl: Option<Arc<crate::registry::control::PageControl>>,
+    media: Option<Arc<crate::media::NativeMediaTasks>>,
+) -> Result<(Arc<NativeDispatch>, Arc<DesktopHost>)> {
+    ensure!(
+        data.is_absolute() && bots.is_absolute(),
+        "宿主数据根必须是绝对目录"
+    );
+    crate::builtinTools::migrateLegacyWorkspaceToolToFiles(&data, &bots);
+    let botRegistry = Arc::new(crate::bot::registry::BotRegistryStore::new(bots.clone()));
+    // 仅装配根创建一对强弱句柄。房间持有的宿主副本不会延长注册表寿命。
+    let rooms = Arc::new(reads::RoomSlot::default());
+    let host = Arc::new(DesktopHost {
+        data: data.clone(),
+        bots,
+        model,
+        bundleTools,
+        protectedRoots,
+        appVersion,
+        memory,
+        mcp,
+        plugins,
+        pageControl,
+        media,
+        #[cfg(feature = "harness")]
+        recall: Arc::default(),
+        botRegistry,
+        continuityIndex: Arc::default(),
+        activity: crate::activity::ActivityRegistry::new(),
+        dispatch: Arc::new(std::sync::OnceLock::new()),
+        rooms: Arc::downgrade(&rooms),
+        operations: Arc::new(std::sync::OnceLock::new()),
+        mobile: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        userHome: Arc::new(std::sync::OnceLock::new()),
+        vaultProfile: Arc::new(std::sync::OnceLock::new()),
+        scienceMemories: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        qqChatMemories: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        #[cfg(feature = "science")]
+        scienceOutbound: Arc::new(std::sync::OnceLock::new()),
+        #[cfg(feature = "work")]
+        workspaceHub: Arc::new(std::sync::OnceLock::new()),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        browser: Arc::new(std::sync::OnceLock::new()),
+        interactions: Interactions::new(),
+        runs: Default::default(),
+        sessionClient: Uuid::new_v4().to_string(),
+    });
+    let turns = Turns::new(host.clone());
+    let single = SingleSessions::new(Arc::new(crate::management::single::TemporaryHost::new(
+        data,
+        host.clone(),
+    )));
+    let dispatch = Arc::new(
+        NativeDispatch::new(turns, single, Arc::new(locale::Language))
+            .withManagement(host.clone())
+            .withHost(reads::DesktopEndpoints { host: host.clone(), rooms: Some(rooms) }),
+    );
+    let erasedDispatch: Arc<dyn std::any::Any + Send + Sync> = dispatch.clone();
+    let _ = host.dispatch.set(Arc::downgrade(&erasedDispatch));
+    Ok((dispatch, host))
+}
+
+pub(crate) use crate::turnError::turnError;
+
+fn optional(files: &ScopedFiles, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    match files.read(name, max) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.code() == "ENOENT" => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn canonicalDirectory(path: &Path) -> Result<PathBuf, TurnError> {
+    if coda_core::path::isWindowsPosixPath(&path.to_string_lossy()) {
+        return Err(TurnError::bad(
+            "Windows 下请点击「选择文件夹」从左侧 Linux 选择 WSL 目录，或填写 \\\\wsl.localhost\\<发行版>\\... 格式的完整路径",
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(TurnError::bad("工作目录必须是绝对路径"));
+    }
+    let dir = coda_core::path::canonicalizePath(path)
+        .map_err(|_| TurnError::new(StatusCode::NOT_FOUND, "工作目录不存在，请重新选择文件夹"))?;
+    if !dir.is_dir() {
+        return Err(TurnError::new(
+            StatusCode::NOT_FOUND,
+            "工作目录不是文件夹，请重新选择",
+        ));
+    }
+    Ok(dir)
+}
+impl DesktopHost {
+    pub(crate) fn settings(&self) -> Result<Value> {
+        readJson(&self.data, "settings.json")
+    }
+    fn shared(&self) -> Result<Vec<PathBuf>, TurnError> {
+        let conf = self.settings().map_err(turnError)?;
+        Ok(conf["mobileLink"]["directories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|v| canonicalDirectory(Path::new(v)).ok())
+            .collect())
+    }
+    pub(crate) fn resolveWorkspace(
+        &self,
+        context: &RequestContext,
+        path: &str,
+    ) -> Result<PathBuf, TurnError> {
+        let cleaned = coda_core::path::normalizeDirectoryInput(path);
+        let dir = canonicalDirectory(Path::new(&cleaned))?;
+        if context.localOwner && !matches!(context.source, RequestSource::Paired(_)) {
+            return Ok(dir);
+        }
+        let permitted = coda_core::path::canonicalizePath(&self.bots)
+            .ok()
+            .is_some_and(|p| coda_core::path::isSameOrWithinPath(&p, &dir))
+            || match &context.source {
+                RequestSource::Paired(_) | RequestSource::Relay(_) => self
+                    .shared()?
+                    .iter()
+                    .any(|p| coda_core::path::isSameOrWithinPath(p, &dir)),
+                RequestSource::Local => {
+                    coda_core::path::canonicalizePath(&self.data.join("workspaces"))
+                        .ok()
+                        .is_some_and(|p| coda_core::path::isSameOrWithinPath(&p, &dir))
+                }
+            };
+        permitted
+            .then_some(dir)
+            .ok_or_else(|| TurnError::forbidden("只能访问已授权的工作目录"))
+    }
+    fn client<'a>(&'a self, context: &'a RequestContext) -> &'a str {
+        context
+            .lease
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&self.sessionClient)
+    }
+    fn isBotHome(&self, dir: &Path) -> bool {
+        coda_core::path::canonicalizePath(&self.bots)
+            .ok()
+            .zip(coda_core::path::canonicalizePath(dir).ok())
+            .is_some_and(|(home, target)| {
+                coda_core::path::isSameOrWithinPath(&home, &target)
+                    && coda_core::path::isSameOrWithinPath(&target, &home)
+            })
+    }
+    /// `~/.coda` 由本进程各 Coda 会话、后台任务与附件上传共用，固定使用宿主级 `sessionClient`；
+    /// Work 工程仍使用页面传入的 `x-coda-lease`（`clientId()`）与单端占用保持一致。
+    pub(super) fn workspaceClient<'a>(
+        &'a self,
+        dir: &Path,
+        context: &'a RequestContext,
+    ) -> &'a str {
+        if self.isBotHome(dir) {
+            &self.sessionClient
+        } else {
+            self.client(context)
+        }
+    }
+    pub fn botRegistry(&self) -> &Arc<crate::bot::registry::BotRegistryStore> {
+        &self.botRegistry
+    }
+    #[cfg_attr(not(feature = "news"), allow(dead_code))]
+    pub(crate) fn interactions(&self) -> &Arc<Interactions> {
+        &self.interactions
+    }
+    #[cfg_attr(not(feature = "news"), allow(dead_code))]
+    pub(crate) fn isBotHomeDir(&self, dir: &Path) -> bool {
+        self.isBotHome(dir)
+    }
+    #[cfg_attr(not(feature = "news"), allow(dead_code))]
+    pub(crate) fn activeRunsSnapshot(&self) -> Vec<ActiveRunSnapshot> {
+        self.runs.snapshot()
+    }
+    pub(crate) fn internalClient(&self) -> &str {
+        &self.sessionClient
+    }
+    fn hasChatActivity(&self, file: &str) -> bool {
+        self.activity.isActive(file)
+            || self
+                .existingGroupRooms()
+                .is_some_and(|hub| hub.isGroupActive(file) || hub.isMemberActiveAnywhere(file))
+    }
+    pub(crate) fn isSessionActive(&self, home: &Path, file: &str) -> bool {
+        self.runs.get(home, file).is_some() || self.hasChatActivity(file)
+    }
+    #[cfg_attr(not(feature = "bot"), allow(dead_code))]
+    pub(crate) fn hasAnyActiveRuns(&self) -> bool {
+        self.runs.hasActive()
+    }
+
+    pub(crate) fn hasActiveBotThreads(&self, home: &Path, file: &str) -> bool {
+        self.hasChatActivity(file) || self.runs.hasBotThreads(home, file)
+    }
+    #[cfg_attr(not(feature = "bot"), allow(dead_code))]
+    pub(crate) fn readSessionLastModelSync(
+        &self,
+        home: &Path,
+        file: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        if let Some(exec) = self.runs.get(home, file)
+            && let Some((work, leaf, _)) = exec.activeSnapshot().ok()?
+        {
+            let targetLeaf = leaf.as_deref().or_else(|| work.lastLeaf());
+            return work.lastSelection(targetLeaf).ok();
+        }
+        let dir = self.openSessionsDirectorySync(home).ok()?;
+        let view = dir.read(file).ok()?;
+        // 损坏或只能展示的历史不能用来选择后台回合的模型。
+        if view.readonlyReason.is_some() {
+            return None;
+        }
+        view.work.lastSelection(view.work.lastLeaf()).ok()
+    }
+    pub(crate) fn openSessionsDirectorySync(
+        &self,
+        home: &Path,
+    ) -> Result<HistoryDirectory, TurnError> {
+        let client = &self.sessionClient;
+        Leases::open(home, client)
+            .and_then(|l| l.claim())
+            .map_err(turnError)?;
+        HistoryDirectory::open(
+            home.to_str()
+                .ok_or_else(|| TurnError::bad("工作目录无效"))?,
+            ".agent/sessions",
+            client,
+        )
+        .map_err(turnError)
+    }
+    pub(crate) fn createBotSessionSync(
+        &self,
+        home: &Path,
+        name: &str,
+        model: Option<(&str, Option<&str>)>,
+    ) -> Result<String, TurnError> {
+        let dir = self.openSessionsDirectorySync(home)?;
+        let mut history = match model {
+            Some((modelId, thinking)) => dir.createWork(None, Some(modelId), thinking),
+            None => dir.createWork(None, None, None),
+        }
+        .map_err(turnError)?;
+        history.rename(name).map_err(turnError)?;
+        history
+            .file()
+            .map(str::to_owned)
+            .ok_or_else(|| TurnError::new(StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"))
+    }
+    pub(crate) fn renameBotSessionSync(
+        &self,
+        home: &Path,
+        file: &str,
+        name: &str,
+    ) -> Result<String, TurnError> {
+        if let Some(active) = self.runs.get(home, file)
+            && let Some(writer) = active.writer()
+        {
+            writer
+                .append(json!({"type":"session_info","name":name}))
+                .map_err(turnError)?;
+            if let Some(hub) = self.existingGroupRooms() {
+                hub.notifyRosterOrConfigChanged(file);
+            }
+            return Ok(name.to_owned());
+        }
+        if let Some(hub) = self.existingGroupRooms() {
+            hub.releaseWriterForMutation(file)?;
+        }
+        let dir = self.openSessionsDirectorySync(home)?;
+        let mut history = dir
+            .take(file, crate::history::Selection::Last)
+            .map_err(turnError)?;
+        history.rename(name).map_err(turnError)?;
+        if let Some(hub) = self.existingGroupRooms() {
+            hub.notifyRosterOrConfigChanged(file);
+        }
+        Ok(name.to_owned())
+    }
+    pub(crate) fn ensureRestrictedThreadSync(
+        &self,
+        home: &Path,
+        file: &str,
+    ) -> Result<String, TurnError> {
+        let relative = format!("devices/{file}");
+        let full = home.join(".agent").join("sessions").join(&relative);
+        if !full.is_file() {
+            let client = &self.sessionClient;
+            Leases::open(home, client)
+                .and_then(|l| l.claim())
+                .map_err(turnError)?;
+            let dir = HistoryDirectory::open(
+                home.to_str()
+                    .ok_or_else(|| TurnError::bad("工作目录无效"))?,
+                ".agent/sessions/devices",
+                client,
+            )
+            .map_err(turnError)?;
+            let rows = [
+                json!({"type":"custom","customType":"codaRestrictedThread","data":{"bot":file}}),
+                json!({"type":"session_info","name":"受限设备对话"}),
+            ];
+            match dir.create(file, None, &rows) {
+                Ok(_) => {}
+                Err(KernelError("EEXIST")) => {}
+                Err(e) => return Err(turnError(e)),
+            }
+        }
+        Ok(relative)
+    }
+    pub(crate) fn readBotSummarySync(
+        &self,
+        home: &Path,
+        file: &str,
+        registry: Option<&crate::bot::registry::BotRegistry>,
+    ) -> Result<Option<Value>, TurnError> {
+        reads::readBotSummary(self, home, file, registry)
+    }
+    pub(crate) fn listBotSummariesSync(
+        &self,
+        home: &Path,
+        paired: bool,
+    ) -> Result<Vec<Value>, TurnError> {
+        reads::listBotSummaries(self, home, paired)
+    }
+    fn history(
+        &self,
+        dir: &Path,
+        sessionDir: &str,
+        context: &RequestContext,
+    ) -> Result<HistoryDirectory, TurnError> {
+        let client = self.workspaceClient(dir, context);
+        // 先拒绝已经被另一页面接管的旧 client，再取得当前租约；不调用强制接管。
+        Leases::assertWrite(dir, Some(client)).map_err(turnError)?;
+        Leases::open(dir, client)
+            .and_then(|l| l.claim())
+            .map_err(turnError)?;
+        HistoryDirectory::open(
+            dir.to_str().ok_or_else(|| TurnError::bad("工作目录无效"))?,
+            sessionDir,
+            client,
+        )
+        .map_err(turnError)
+    }
+}
+
+#[async_trait]
+impl TurnHost for DesktopHost {
+    async fn pairedRoots(&self, _: &str) -> Result<PairedRoots, TurnError> {
+        Ok(PairedRoots {
+            botHome: canonicalDirectory(&self.bots)?,
+            shared: self.shared()?,
+        })
+    }
+    fn resolveWorkDirectory(
+        &self,
+        context: &RequestContext,
+        directory: &str,
+    ) -> Result<PathBuf, TurnError> {
+        self.resolveWorkspace(context, directory)
+    }
+    async fn preflight(
+        &self,
+        request: &TurnRequest,
+        _: &TurnSignals,
+    ) -> Result<PreparedTurn, TurnError> {
+        let workspace = match request.entry {
+            Entry::Bot => canonicalDirectory(&self.bots)?,
+            Entry::Work => self.resolveWorkspace(
+                &request.context,
+                request.input.directory.as_deref().unwrap_or_default(),
+            )?,
+        };
+        if request.input.resendFrom.is_some() && request.input.sessionFile.is_none() {
+            return Err(TurnError::bad("重发需要指定原对话"));
+        }
+        inputs::validate(&request.input)?;
+        let file = request
+            .botThread
+            .clone()
+            .or_else(|| request.input.sessionFile.clone())
+            .unwrap_or_else(|| format!("{}.jsonl", Uuid::new_v4()));
+        // 群聊文件禁止经 POST /api/agent 或旧 POST /api/bot 发起回合（botGroupChatDesign §4.8.2）。
+        if self.isGroupBotFile(&file) {
+            return Err(TurnError::bad("群聊请通过 /api/bot/group/send 发送消息"));
+        }
+        Leases::assertWrite(
+            &workspace,
+            Some(self.workspaceClient(&workspace, &request.context)),
+        )
+        .map_err(turnError)?;
+        let execution = Execution::new(self.clone(), workspace.clone(), file.clone());
+        execution.setRelay(request.background.is_some());
+        Ok(PreparedTurn {
+            workspace,
+            file,
+            execution,
+        })
+    }
+}

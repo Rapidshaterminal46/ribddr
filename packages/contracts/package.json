@@ -1,0 +1,50 @@
+{
+  "name": "@coda/contracts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./hostApi": "./src/hostApi.ts",
+    "./ai": "./src/ai.ts",
+    "./kernelEvent": "./src/kernelEvent.ts",
+    "./sessionFile": "./src/sessionFile.ts",
+    "./clientApi": "./src/clientApi.ts",
+    "./clientPolicy": "./src/clientPolicy.ts",
+    "./apiInventory": "./src/apiInventory.ts",
+    "./agent/types": "./src/agent/types.ts",
+    "./agent/mentionSources": "./src/agent/mentionSources.ts",
+    "./singleAgent/types": "./src/singleAgent/types.ts",
+    "./desktop": "./src/desktop.ts",
+    "./pane": "./src/pane.ts",
+    "./productModules": "./src/productModules.ts",
+    "./harnessRelay": "./src/harnessRelay.ts",
+    "./harnessAcp": "./src/harnessAcp.ts",
+    "./harnessRemote": "./src/harnessRemote.ts",
+    "./news": "./src/news.ts",
+    "./projectManifest": "./src/projectManifest.ts",
+    "./nodeMenu": "./src/nodeMenu.ts",
+    "./modelReasoning": "./src/modelReasoning.ts",
+    "./customModel": "./src/customModel.ts",
+    "./documentFormats": "./src/documentFormats.ts",
+    "./agent/toolCalls": "./src/agent/toolCalls.ts",
+    "./pluginManifest": "./src/pluginManifest.ts",
+    "./settingsSave": "./src/settingsSave.ts",
+    "./modelData": "./src/modelData.ts",
+    "./canvas": "./src/canvas.ts",
+    "./canvasShortcuts": "./src/canvasShortcuts.ts",
+    "./appShortcuts": "./src/appShortcuts.ts",
+    "./workspace": "./src/workspace.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "validate:inventory": "bun scripts/validateApiInventory.ts"
+  },
+  "dependencies": {
+    "@coda/identity": "workspace:*",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@coda/file": "workspace:*",
+    "@coda/tokens": "workspace:*"
+  }
+}

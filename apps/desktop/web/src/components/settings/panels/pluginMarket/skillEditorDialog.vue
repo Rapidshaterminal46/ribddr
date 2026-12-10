@@ -1,0 +1,383 @@
+<template>
+  <modalDialog v-model="visible" class="workDialog" width="640px" alignCenter :beforeClose="close" @closed="emit('closed')">
+    <template #header="{ titleId, titleClass }">
+      <span class="dialogBadge" data-tone="info"><icon-book aria-hidden="true" /></span>
+      <span :id="titleId" :class="titleClass">编辑技能 · {{ skill.displayName }}</span>
+    </template>
+    <div class="skillEditor" :aria-busy="filesLoading || fileLoading">
+      <inlineAlert v-if="filesError" :title="filesError" type="error" showIcon />
+      <template v-else>
+        <div class="fileTree">
+          <actionButton
+            v-if="isDirectorySkill"
+            class="newFileButton"
+            variant="secondary"
+            compactTouch
+            :loading="creating"
+            :disabled="saving || moving"
+            @click="createFile">
+            <icon-file-plus v-if="!creating" :size="14" aria-hidden="true" />
+            <span>新建文件</span>
+          </actionButton>
+          <div :key="treeVersion" class="tree" role="tree" aria-label="技能文件树">
+            <skillTreeNode
+              :node="treeRoot"
+              :selectedKey="selectedPath"
+              :dirtyKeys="dirtyPaths"
+              :draggable="isDirectorySkill"
+              :allowDrag="allowDrag"
+              :allowDrop="allowDrop"
+              :draggingNode="draggingNode"
+              :dropTargetKey="dropTargetKey"
+              :dropType="dropType"
+              @select="handleNodeClick"
+              @dragStart="handleDragStart"
+              @dragUpdate="handleDragUpdate"
+              @dragEnd="clearDragState"
+              @nodeDrop="handleNodeDrop" />
+          </div>
+        </div>
+        <div class="fileEditor">
+          <inlineAlert v-if="fileError" :title="fileError" type="error" showIcon />
+          <template v-else>
+            <p v-if="selectedPath === mainPath" class="mainFileHint">name 为技能标识，不可修改</p>
+            <textInput
+              v-model="draft"
+              class="sourceInput"
+              type="textarea"
+              :rows="14"
+              resize="none"
+              :disabled="fileLoading || saving"
+              :aria-label="`${selectedPath} 源码`"
+              :spellcheck="false" />
+          </template>
+        </div>
+      </template>
+    </div>
+    <template #footer>
+      <actionButton variant="secondary" size="medium" compactTouch :disabled="saving || moving || confirming" @click="close()">关闭</actionButton>
+      <actionButton variant="ink" size="medium" compactTouch :loading="saving" :disabled="fileLoading || !!fileError || draft === original || confirming" @click="save">保存</actionButton>
+    </template>
+  </modalDialog>
+</template>
+
+<script setup lang="ts">
+import axios from "axios";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { confirmDialog } from "@/components/ui/confirmDialog";
+import { toast } from "@/components/ui/toast";
+import { IconBook, IconFilePlus } from "@tabler/icons-vue";
+import actionButton from "@/components/ui/actionButton.vue";
+import inlineAlert from "@/components/ui/inlineAlert.vue";
+import modalDialog from "@/components/ui/modalDialog.vue";
+import textInput from "@/components/ui/textInput.vue";
+import skillTreeNode, { type SkillTreeDropType, type SkillTreeNodeData } from "./skillTreeNode.vue";
+import type { Plugin } from "./types";
+
+const { skill } = defineProps<{ skill: Plugin }>();
+const emit = defineEmits<{ saved: []; closed: [] }>();
+const visible = ref(true);
+const files = ref<string[]>([]);
+const mainPath = ref("");
+const filesLoading = ref(true);
+const filesError = ref("");
+const treeVersion = ref(0);
+const selectedPath = ref("");
+const draft = ref("");
+const original = ref("");
+const fileLoading = ref(true);
+const fileError = ref("");
+const saving = ref(false);
+const creating = ref(false);
+const moving = ref(false);
+const confirming = ref(false);
+const draggingNode = ref<SkillTreeNodeData | null>(null);
+const dropTargetKey = ref<string | null>(null);
+const dropType = ref<SkillTreeDropType | null>(null);
+const drafts = new Map<string, string>();
+const dirtyPaths = ref(new Set<string>());
+const headers = { "x-coda-workspace": "1" };
+let controller = new AbortController();
+
+// 单文件技能只有主文件本身，没有可管理的附属文件目录。
+const isDirectorySkill = computed(() => files.value.length > 1 || files.value[0] !== mainPath.value);
+const treeRoot = computed<SkillTreeNodeData>(() => {
+  const root: SkillTreeNodeData = { key: "", label: skill.displayName, type: "directory", children: [] };
+  const directories = new Map<string, SkillTreeNodeData>([["", root]]);
+  for (const path of files.value) {
+    const parts = path.split("/");
+    let parentKey = "";
+    for (let index = 0; index < parts.length - 1; index++) {
+      const key = parts.slice(0, index + 1).join("/");
+      if (!directories.has(key)) {
+        const node: SkillTreeNodeData = { key, label: parts[index]!, type: "directory", children: [] };
+        directories.get(parentKey)!.children!.push(node);
+        directories.set(key, node);
+      }
+      parentKey = key;
+    }
+    directories.get(parentKey)!.children!.push({ key: path, label: parts.at(-1)!, type: "file" });
+  }
+  return root;
+});
+
+onBeforeUnmount(() => controller.abort());
+onMounted(loadFiles);
+
+async function loadFiles() {
+  filesLoading.value = true;
+  filesError.value = "";
+  try {
+    const { data } = await axios.get("/api/skills/list", { params: { name: skill.name }, headers, signal: controller.signal });
+    if (data.code !== 200 || typeof data.data?.mainPath !== "string" || !Array.isArray(data.data.files) || !data.data.files.every((path: unknown) => typeof path === "string")) {
+      throw new Error(data.message || "技能文件列表格式错误");
+    }
+    mainPath.value = data.data.mainPath;
+    files.value = data.data.files;
+    clearDragState();
+    treeVersion.value++;
+    if (!selectedPath.value || !files.value.includes(selectedPath.value)) await selectFile(mainPath.value);
+  } catch (error) {
+    if (!controller.signal.aborted) filesError.value = errorMessage(error, "读取技能文件列表失败，请重新打开重试");
+  } finally {
+    filesLoading.value = false;
+  }
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  if (axios.isAxiosError(error)) return typeof error.response?.data?.message === "string" ? error.response.data.message : fallback;
+  return error instanceof Error ? error.message : fallback;
+}
+
+async function selectFile(path: string) {
+  if (path === selectedPath.value || saving.value) return;
+  const previousPath = selectedPath.value;
+  if (previousPath) {
+    if (draft.value !== original.value) {
+      drafts.set(previousPath, draft.value);
+      dirtyPaths.value.add(previousPath);
+    } else {
+      drafts.delete(previousPath);
+      dirtyPaths.value.delete(previousPath);
+    }
+  }
+  selectedPath.value = path;
+  const cached = drafts.get(path);
+  draft.value = cached ?? "";
+  original.value = "";
+  fileError.value = "";
+  fileLoading.value = true;
+  controller.abort();
+  const requestController = new AbortController();
+  controller = requestController;
+  try {
+    const { data } = await axios.get("/api/skills/read", {
+      params: path === mainPath.value ? { name: skill.name } : { name: skill.name, path },
+      headers,
+      signal: requestController.signal,
+    });
+    if (requestController.signal.aborted || selectedPath.value !== path) return;
+    if (data.code !== 200 || typeof data.data?.content !== "string") throw new Error(data.message || "技能内容格式错误");
+    original.value = data.data.content;
+    if (cached === undefined) draft.value = data.data.content;
+  } catch (error) {
+    if (!requestController.signal.aborted && selectedPath.value === path) fileError.value = errorMessage(error, "读取文件失败，请重新选择重试");
+  } finally {
+    if (selectedPath.value === path) fileLoading.value = false;
+  }
+}
+
+function handleNodeClick(data: SkillTreeNodeData) {
+  if (data.type === "file") selectFile(data.key);
+}
+
+function handleDragStart(node: SkillTreeNodeData) {
+  draggingNode.value = node;
+  dropTargetKey.value = null;
+  dropType.value = null;
+}
+
+function handleDragUpdate(targetKey: string | null, nextDropType: SkillTreeDropType | null) {
+  dropTargetKey.value = targetKey;
+  dropType.value = nextDropType;
+}
+
+function clearDragState() {
+  draggingNode.value = null;
+  dropTargetKey.value = null;
+  dropType.value = null;
+}
+
+function allowDrag(data: SkillTreeNodeData) {
+  return isDirectorySkill.value && data.type === "file" && data.key !== mainPath.value && !saving.value && !moving.value;
+}
+
+function parentOf(path: string) {
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+}
+
+function allowDrop(dragging: SkillTreeNodeData, drop: SkillTreeNodeData, type: SkillTreeDropType) {
+  if (!allowDrag(dragging)) return false;
+  if (dragging.key === drop.key) return false;
+  if (dragging.type === "directory" && (dragging.key === "" || drop.key.startsWith(`${dragging.key}/`))) return false;
+  if (type === "inner") return drop.type === "directory";
+  // 仅允许拖到同目录内的兄弟文件前后调整顺序；跨目录移动统一走拖入目录节点。
+  if (drop.type !== "file") return false;
+  return parentOf(dragging.key) === parentOf(drop.key);
+}
+
+async function handleNodeDrop(dragging: SkillTreeNodeData, drop: SkillTreeNodeData, nextDropType: SkillTreeDropType) {
+  if (moving.value || !allowDrop(dragging, drop, nextDropType)) return;
+  const sourcePath = dragging.key;
+  if (nextDropType === "inner") {
+    const fileName = sourcePath.split("/").pop()!;
+    const targetPath = drop.key ? `${drop.key}/${fileName}` : fileName;
+    if (targetPath === sourcePath) { treeVersion.value++; return; }
+    moving.value = true;
+    try {
+      const { data } = await axios.put("/api/skills/move", { name: skill.name, path: sourcePath, target: targetPath }, { headers });
+      if (data.code !== 200) throw new Error(data.message || "移动文件失败");
+      if (drafts.has(sourcePath)) { drafts.set(targetPath, drafts.get(sourcePath)!); drafts.delete(sourcePath); }
+      if (dirtyPaths.value.has(sourcePath)) { dirtyPaths.value.add(targetPath); dirtyPaths.value.delete(sourcePath); }
+      if (selectedPath.value === sourcePath) selectedPath.value = targetPath;
+      await loadFiles();
+    } catch (error) {
+      toast.error(errorMessage(error, "移动文件失败，请重试"));
+      treeVersion.value++;
+    } finally {
+      moving.value = false;
+    }
+    return;
+  }
+  // 同目录内调整顺序（dropType 为 before/after），不改变文件路径。
+  const siblings = files.value.filter(path => path !== mainPath.value && path !== sourcePath);
+  const dropIndex = siblings.indexOf(drop.key);
+  const insertIndex = dropIndex < 0 ? siblings.length : nextDropType === "before" ? dropIndex : dropIndex + 1;
+  siblings.splice(insertIndex, 0, sourcePath);
+  moving.value = true;
+  try {
+    const { data } = await axios.put("/api/skills/order", { name: skill.name, order: siblings }, { headers });
+    if (data.code !== 200) throw new Error(data.message || "保存顺序失败");
+    await loadFiles();
+  } catch (error) {
+    toast.error(errorMessage(error, "保存顺序失败，请重试"));
+    treeVersion.value++;
+  } finally {
+    moving.value = false;
+  }
+}
+
+async function createFile() {
+  if (creating.value || saving.value || !isDirectorySkill.value) return;
+  const directory = selectedPath.value.includes("/") ? selectedPath.value.slice(0, selectedPath.value.lastIndexOf("/")) : "";
+  let fileName: string;
+  try {
+    const { value } = await confirmDialog.prompt(directory ? `新文件将创建在“${directory}”目录` : "新文件将创建在技能根目录", "新建文件", {
+      inputPattern: /^[^\\/]+$/,
+      inputValidator: value => !!value?.trim() || "请输入文件名称",
+      inputErrorMessage: "名称不能包含斜杠",
+      confirmButtonText: "创建",
+      cancelButtonText: "取消",
+    });
+    fileName = value.trim();
+  } catch { return; }
+  const path = directory ? `${directory}/${fileName}` : fileName;
+  creating.value = true;
+  try {
+    const { data } = await axios.post("/api/skills/create", { name: skill.name, path }, { headers });
+    if (data.code !== 200) throw new Error(data.message || "创建文件失败");
+    await loadFiles();
+    await selectFile(path);
+  } catch (error) {
+    toast.error(errorMessage(error, "创建文件失败，请重试"));
+  } finally {
+    creating.value = false;
+  }
+}
+
+async function close(done?: () => void) {
+  if (saving.value || confirming.value) return;
+  if (draft.value !== original.value || dirtyPaths.value.size) {
+    confirming.value = true;
+    try {
+      await confirmDialog.confirm("修改尚未保存，确定放弃修改并关闭吗？", "未保存的修改", { confirmButtonText: "放弃修改", cancelButtonText: "继续编辑", type: "warning" });
+    } catch { return; }
+    finally { confirming.value = false; }
+  }
+  if (done) done();
+  else visible.value = false;
+}
+
+async function save() {
+  if (fileLoading.value || saving.value || fileError.value || confirming.value || draft.value === original.value) return;
+  saving.value = true;
+  const path = selectedPath.value;
+  const content = draft.value;
+  try {
+    const { data } = await axios.put("/api/skills/save", { name: skill.name, ...(path === mainPath.value ? {} : { path }), content }, { headers });
+    if (data.code !== 200) throw new Error(data.message || "保存文件失败");
+    if (selectedPath.value === path) original.value = content;
+    drafts.delete(path);
+    dirtyPaths.value.delete(path);
+    emit("saved");
+    toast.success("已保存");
+  } catch (error) {
+    toast.error(errorMessage(error, "保存文件失败，请重试"));
+  } finally {
+    saving.value = false;
+  }
+}
+</script>
+
+<style lang="scss" scoped>
+.skillEditor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--uiSpace12);
+
+  .fileTree {
+    display: flex;
+    flex-direction: column;
+    gap: var(--uiSpace8);
+    width: 100%;
+
+    .newFileButton {
+      align-self: flex-end;
+      gap: var(--uiSpace4);
+    }
+
+    .tree {
+      display: flex;
+      flex-direction: column;
+      gap: var(--uiSpace2);
+      max-height: 160px;
+      padding: var(--uiSpace6);
+      border-radius: var(--uiRadiusMd);
+      background: var(--uiFillSubtle);
+      overflow-y: auto;
+    }
+  }
+
+  .fileEditor {
+    display: flex;
+    flex-direction: column;
+    gap: var(--uiSpace8);
+    min-width: 0;
+
+    .mainFileHint {
+      margin: 0;
+      color: var(--uiTextSecondary);
+      font-size: var(--uiFontLabel);
+      line-height: var(--uiLineLabel);
+    }
+  }
+
+  .sourceInput {
+    :deep(textarea) {
+      font-family: var(--uiFontMono);
+      line-height: 1.6;
+      tab-size: 2;
+    }
+  }
+}
+</style>

@@ -1,0 +1,10 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+services:
+  coturn:
+    image: coturn/coturn:4.6
+    container_name: coda-coturn
+    restart: unless-stopped
+    network_mode: host
+    command: ["-c", "/etc/coturn/turnserver.conf", "--log-file=stdout"]
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro

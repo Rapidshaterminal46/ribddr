@@ -1,0 +1,20 @@
+{
+  "name": "@coda/host",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": { "types": "./src/index.d.ts" },
+    "./source": "./src/source.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@babel/parser": "7.29.8",
+    "@coda/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "26.5.0"
+  }
+}

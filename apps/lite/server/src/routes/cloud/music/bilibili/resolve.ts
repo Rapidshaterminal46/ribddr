@@ -1,0 +1,12 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { Router } from "express";
+import { z } from "zod";
+import { validateFields } from "@/lib/middleware";
+import { success } from "@/lib/responseFormat";
+import { cloudIdSchema } from "@/utils/cloud/projects";
+import u from "@/utils";
+
+const schema = z.strictObject({ projectId: cloudIdSchema, input: z.string().min(1).max(2048) });
+export default Router().post("/", validateFields(schema.shape), async (req, res) => {
+  res.json(success(await u.cloud.runtime(req).musicBilibili.resolve(u.cloud.session(req), schema.parse(req.body), u.cloud.access(req, "produce"))));
+});

@@ -1,0 +1,17 @@
+/* 官网专用展示与布局 Token（docs/designSystem.md §11.9、D36）。
+   全仓共用语义 Token 由 main.css 经 @coda/tokens/tokens.css 与 @coda/tokens/autoDark.css 引入。 */
+:root {
+  color-scheme: light dark;
+  --uiDurationSweep: 2s;
+  --uiFontHero: clamp(56px, 8.4vw, 148px);
+  --uiFontSection: clamp(40px, 5.6vw, 88px);
+  --uiSpaceSection: clamp(72px, 11vw, 168px);
+  --uiSiteWidth: 1200px;
+  --uiSiteGutter: clamp(20px, 4vw, 40px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --uiDurationSweep: 0ms;
+  }
+}
